@@ -731,14 +731,17 @@ class TestAlphaEvolveMonitor(unittest.TestCase):
         self.assertAlmostEqual(status["stats"]["best_score"], 1e-7)
 
     def test_ae_api_and_evaluator_compliance(self, mock_load_config):
-        """Verifies compliance with AE Discovery Engine API, workers.py, and all 18 evaluators."""
+        """Verifies compliance with AE Discovery Engine API, workers.py, and all 21 evaluators."""
         del mock_load_config
 
-        # 1. All 18 user_examples primary metrics resolve to maximize (higher_is_better=True)
+        # 1. All 21 user_examples primary metrics resolve to maximize (higher_is_better=True)
         user_example_primary_metrics = [
             "score",
             "lift_to_drag_ratio",
             "bird_strike_score",
+            "crashworthiness_score",
+            "drop_protection_score",
+            "f1_aero_lap_score",
             "sum_of_radii",
             "stent_clinical_fitness_score",
             "multiparameter_docking_score",

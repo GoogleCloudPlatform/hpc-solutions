@@ -1,0 +1,57 @@
+{
+  "model_name": "Clean-Room FIA 2017 Parametric Open-Wheel Formula 1 Car",
+  "standards_and_references": {
+    "regulations": "2017 FIA Formula One Technical Regulations (Art. 3.2 overall width 2,000 mm, Art. 3.3 1,800 mm delta front wing & Y250 neutral central section, Art. 3.5.3 175 x 1,050 mm rear diffuser box, Art. 3.6 950 x 800 mm dual-element rear wing, Art. 3.7 1,600 mm floor & reference plank, Art. 12.4 wide 305/405 mm Ø660 mm tires).",
+    "airfoil_theory": "I. H. Abbott & A. E. von Doenhoff, 'Theory of Wing Sections' (Dover, 1959) — analytical NACA 4-digit cambered airfoil equations.",
+    "aerodynamics_reference": "J. Katz, 'Race Car Aerodynamics: Designing for Speed' (2nd ed., Bentley Publishers, 2006) — ground-effect Venturi floor, chassis rake, diffuser vortex strakes, and open-wheel wake control.",
+    "geometry_license": "Apache-2.0 (programmatically generated in pure NumPy by src/geometry/f1_parametric_stl.py; supports optional BYOM custom 6-solid STL via F1_CAD_STL_PATH)."
+  },
+  "chassis_dimensions": {
+    "wheelbase_m": 3.500,
+    "overall_width_m": 2.000,
+    "half_car_width_m": 1.000,
+    "front_axle_x_m": 0.000,
+    "rear_axle_x_m": 3.500,
+    "front_tire_width_m": 0.305,
+    "rear_tire_width_m": 0.405,
+    "tire_outer_diameter_m": 0.660,
+    "tire_radius_m": 0.330,
+    "front_wing_span_m": 1.800,
+    "floor_width_m": 1.600,
+    "diffuser_width_m": 1.050,
+    "rear_wing_span_m": 0.950,
+    "rear_wing_max_height_m": 0.850
+  },
+  "wind_tunnel_conditions": {
+    "freestream_velocity_m_s": 50.0,
+    "freestream_speed_kmh": 180.0,
+    "air_density_kg_m3": 1.225,
+    "kinematic_viscosity_m2_s": 1.5e-05,
+    "dynamic_pressure_pa": 1531.25,
+    "wheel_angular_velocity_rad_s": -151.5152,
+    "turbulence_model": "SpalartAllmaras",
+    "moving_ground": true,
+    "symmetry_plane": "y = 0.0 (half-car model, forces multiplied by 2.0 for full car)"
+  },
+  "design_bounds": {
+    "front_ride_height_mm": [18.0, 50.0],
+    "rear_ride_height_mm": [45.0, 95.0],
+    "diffuser_angle_deg": [7.0, 22.0],
+    "diffuser_strake_height_mm": [15.0, 85.0],
+    "fw_flap_angle_deg": [8.0, 28.0],
+    "fw_outwash_toe_deg": [0.0, 12.0],
+    "rw_aoa_deg": [14.0, 38.0],
+    "sidepod_undercut_ratio": [0.05, 0.60]
+  },
+  "fia_2017_guardrails": {
+    "min_front_plank_clearance_mm": 20.0,
+    "min_positive_rake_delta_mm": 5.0,
+    "max_diffuser_box_height_mm": 175.0,
+    "diffuser_expansion_length_mm": 525.0,
+    "diffuser_step_offset_mm": 20.0,
+    "min_strake_ground_clearance_mm": 15.0,
+    "min_sidepod_radiator_inlet_area_m2": 0.088,
+    "target_front_aero_balance": 0.445,
+    "aero_balance_deadband": 0.028
+  }
+}
