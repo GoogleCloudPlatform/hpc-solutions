@@ -41,9 +41,12 @@ solutions/alphaevolve/
 │   ├── signal_processing/
 │   ├── airfoil_optimization/
 │   ├── airfoil_openfoam/
+│   ├── f1_racecar_openfoam/
 │   ├── heatsink_openfoam/
 │   ├── rocket_nozzle_openfoam/
 │   ├── bird_strike_wing/
+│   ├── bumper_beam_crash/
+│   ├── cell_phone_drop_openradioss/
 │   ├── coronary_stent_openradioss/
 │   ├── drug_discovery_docking/
 │   ├── eda_openroad_ppa_floorplan/
@@ -73,9 +76,12 @@ We prepackaged a set of examples to get you started. For an overview of the prov
 | `nbody_molecular_dynamics` | C++ | `simulation_speed_score` | Multi-node MPI orchestration |
 | `airfoil_optimization` | Python | `lift_to_drag_ratio` | Uses OpenFOAM for 2D CFD simulation |
 | `airfoil_openfoam` | Python | `lift_to_drag_ratio` | OpenFOAM-14 2D incompressible RANS (`airFoil2D`) CST optimization (`--vars base_evaluator_image=ubuntu:24.04`) |
+| `f1_racecar_openfoam` | Python | `f1_aero_lap_score` | OpenFOAM-14 3D FIA 2017 parametric Formula 1 Spalart-Allmaras RANS optimization (`--vars base_evaluator_image=ubuntu:24.04`) |
 | `heatsink_openfoam` | Python | `thermal_score` | OpenFOAM-14 3D liquid-cooling cold-plate CHT (`foamMultiRun`) optimization (`--vars base_evaluator_image=ubuntu:24.04`) |
 | `rocket_nozzle_openfoam` | Python | `thrust_coefficient` | OpenFOAM-14 2D axisymmetric supersonic nozzle (`shockFluid`) optimization (`--vars base_evaluator_image=ubuntu:24.04`) |
 | `bird_strike_wing` | Python | `bird_strike_score` | OpenRADIOSS aerospace wing leading-edge SPH bird-strike optimization |
+| `bumper_beam_crash` | Python | `crashworthiness_score` | OpenRADIOSS automotive bumper beam & crash-box pole-impact optimization |
+| `cell_phone_drop_openradioss` | Python | `drop_protection_score` | OpenRADIOSS multi-orientation 3D smartphone drop-test housing optimization |
 | `coronary_stent_openradioss` | Python | `stent_clinical_fitness_score` | OpenRADIOSS L605 CoCr coronary stent deployment & recoil optimization |
 | `drug_discovery_docking` | Python | `multiparameter_docking_score` | 3D structure-based drug discovery docking & multiparameter lead optimization |
 | `eda_openroad_ppa_floorplan` | Python | `ppa_composite_score` | OpenROAD 7nm ASAP7 macro floorplanning & 3-corner PPA optimization (`--vars base_evaluator_image=docker.io/openroad/orfs:26Q3-586-gfbc8fa48d`) |
