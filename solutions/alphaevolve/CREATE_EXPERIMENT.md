@@ -328,6 +328,15 @@ To manage and run multiple distinct experiments or different versions of the sam
 
     For full details matching infrastructure workloads, see the [Google Cloud Compute Resource guidelines](https://docs.cloud.google.com/compute/docs/machine-resource).
 
+### Slurm & Multi-Node MPI Evaluators
+
+When running via [`blueprints/alphaevolve/alpha-evolve-slurm.yaml`](../../blueprints/alphaevolve/alpha-evolve-slurm.yaml):
+
+*   **SPMD launch (`srun --mpi=pmix`):** When `slurm_nodes * slurm_ntasks_per_node > 1`, `eval-slurm.sh` launches `python -m alpha_evolve.runner --mode evaluator` on **every** MPI rank inside its own isolated Apptainer container (`--cleanenv --contain --no-home --pwd /tmp`), forwarding `SLURM_*`, `PMIX_*`, `PMI_*`, `OMPI_COMM_WORLD_*`, and `RANK` via `APPTAINERENV_*` (excluding `SLURM_JWT*` / `SLURM_REST_*`).
+*   **Invoke MPI binaries directly (avoid nested `mpirun`):** In multi-task Slurm runs, `evaluator.py` should execute the compiled MPI binary directly (for example `user_examples/fsi_var_monte_carlo`) so all ranks join the `srun --mpi=pmix` communicator. Examples whose fallback path spawns a nested `mpirun` (such as `user_examples/nbody_molecular_dynamics`) should be run single-task (`slurm_nodes=1`, `slurm_ntasks_per_node=1`) unless `evaluator.py` is updated to call the binary directly when `SLURM_NTASKS > 1`.
+*   **Rank-0-only GCS writes:** Only the primary MPI rank (`is_primary_mpi_rank()`) writes `program_candidate_result.json` and `logs/evaluator_<candidate_id>.log` to avoid concurrent GCSFuse write conflicts (`ESTALE`). Combined Slurm stdout (`logs/slurm_<job_id>_<slurm_id>.out`) tags each line with `rank=<id>` and logs non-primary rank return dicts at `DEBUG`.
+*   **Machine types, GPUs, and Spot VMs:** Evaluator nodes default to x86\_64 CPU (`n2-standard-4`, `eval_advanced_machine_features: {threads_per_core: 1}`, so Slurm sees physical cores; override to `{threads_per_core: null}` or `{}` for non-SMT or shared-core shapes). See [Slurm Execution Mode](../../blueprints/alphaevolve/README.md#slurm-execution-mode-alternative-to-cloud-batch) for `eval_machine_type`, `eval_disk_type`, `eval_advanced_machine_features`, `slurm_instance_image`, `eval_instance_image`, `eval_instance_image_custom`, `eval_guest_accelerator`, `eval_enable_spot_vm`, and `slurm_gpus`.
+
 
 ## Troubleshooting & Logs
 

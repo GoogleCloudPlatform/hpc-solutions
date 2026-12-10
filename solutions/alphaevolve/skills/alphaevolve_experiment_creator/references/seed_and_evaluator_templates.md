@@ -164,10 +164,41 @@ def evaluate_candidate() -> dict:
 
 Define `postprocess(top_programs)` in `evaluator.py` when the experiment needs
 end-of-run domain plots, polar sweeps, or summary tables uploaded to GCS once
-evolution finishes:
+evolution finishes. On Slurm, `postprocess()` runs inside the **controller**
+container (which mounts the full shared bucket), whereas per-candidate
+evaluation runs inside **evaluator** containers where `<exp>/results/` is not
+mounted (`source/` and `data/` are read-only; only `_CANDIDATE_DIR`,
+`<mount>/<exp>/logs/`, `/tmp`, and the isolated workspace copy under
+`/tmp/ae_eval_ws_*` are writable).
+Keep `<exp>/results/` writes strictly inside `postprocess()`, and use relative
+paths or `Path(__file__).resolve().parent` (never hardcoded `/app/experiment/`)
+inside the candidate evaluation function:
 
 ```python
 def postprocess(top_programs: list[dict]) -> None:
-    # Generate summary plots or artifacts under /mnt/disks/share/<exp>/results/
+    # Runs on the controller; /mnt/disks/share/<exp>/results/ is writable here.
+    pass
+```
+
+### Slurm SPMD Multi-Rank MPI Snippet
+
+On multi-task Slurm runs (`slurm_nodes * slurm_ntasks_per_node > 1`),
+`eval-slurm.sh` launches every rank under `srun --mpi=pmix`. Run the compiled
+MPI binary directly instead of spawning a nested `mpirun`, and guard any custom
+file or GCS outputs with `is_primary_mpi_rank()`:
+
+```python
+import os
+from pathlib import Path
+import subprocess
+from alpha_evolve.cloud_evaluator import is_primary_mpi_rank
+
+WORK_DIR = Path(__file__).resolve().parent
+binary = str(WORK_DIR / "sim_bin")
+# Execute directly under Slurm's srun --mpi=pmix launch (avoid nested mpirun).
+proc = subprocess.run([binary], cwd=WORK_DIR, capture_output=True, text=True, timeout=120)
+if is_primary_mpi_rank():
+    # Write any optional diagnostic artifact under os.environ["_CANDIDATE_DIR"]
+    # or Path(os.environ["_MOUNT_PATH"]) / os.environ["_USER_EXPERIMENT_NAME"] / "logs".
     pass
 ```

@@ -52,6 +52,8 @@ resource "terraform_data" "validate_experiment_config" {
     user_experiment_name          = var.user_experiment_name
     model                         = var.model
     evaluation_mode               = var.evaluation_mode
+    slurm_cluster_name            = var.slurm_cluster_name
+    slurm_partition               = var.slurm_partition
     evaluation_provisioning_model = var.evaluation_provisioning_model
     evaluation_machine_type       = var.evaluation_machine_type
     accelerator_count             = var.accelerator_count
@@ -75,12 +77,27 @@ resource "terraform_data" "validate_experiment_config" {
     }
 
     precondition {
-      condition     = var.evaluation_provisioning_model != "FLEX_START" || can(regex("^(g2|g4|a2|a3|a4|a4x|n1|h4d)-", var.evaluation_machine_type))
+      condition     = var.evaluation_mode != "slurm" || length(var.user_experiment_name) <= 15
+      error_message = "In 'slurm' mode, user_experiment_name ('${var.user_experiment_name}') must be <= 15 characters so generated service account IDs stay within GCP's 30-character limit."
+    }
+
+    precondition {
+      condition     = var.evaluation_mode != "slurm" || can(regex("^[a-z][a-z0-9]{0,9}$", var.slurm_cluster_name))
+      error_message = "In 'slurm' mode, slurm_cluster_name ('${var.slurm_cluster_name}') must match '^[a-z][a-z0-9]{0,9}$'."
+    }
+
+    precondition {
+      condition     = var.evaluation_mode != "slurm" || (can(regex("^[a-z][a-z0-9]{0,13}$", var.slurm_partition)) && var.slurm_partition != "aectrl")
+      error_message = "In 'slurm' mode, slurm_partition ('${var.slurm_partition}') must match '^[a-z][a-z0-9]{0,13}$' and cannot be 'aectrl' (reserved for the controller partition)."
+    }
+
+    precondition {
+      condition     = var.evaluation_mode != "batch" || var.evaluation_provisioning_model != "FLEX_START" || can(regex("^(g2|g4|a2|a3|a4|a4x|n1|h4d)-", var.evaluation_machine_type))
       error_message = "DWS FLEX_START is not supported for machine family '${var.evaluation_machine_type}'. FLEX_START on Cloud Batch requires GPU accelerator-enabled VM or H4D instances (supported: G2, G4, A2, A3, A4, A4x, N1, H4D)."
     }
 
     precondition {
-      condition = !can(regex("^n1-", var.evaluation_machine_type)) || (
+      condition = var.evaluation_mode != "batch" || !can(regex("^n1-", var.evaluation_machine_type)) || (
         var.accelerator_count != null && var.accelerator_count > 0 &&
         var.accelerator_type != null && contains(["nvidia-tesla-t4", "nvidia-tesla-p4", "nvidia-tesla-v100", "nvidia-tesla-p100"], var.accelerator_type)
       )

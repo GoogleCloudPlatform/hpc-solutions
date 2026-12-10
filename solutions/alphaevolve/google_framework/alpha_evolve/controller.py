@@ -20,11 +20,12 @@ import json
 import logging
 import os
 import re
-from typing import Any, Callable, Dict, Optional
+import signal
+from typing import Any, Callable, Dict, List, Optional
 
 from .client import AlphaEvolveClient
 from .config import ControllerConfig
-from .execution import ExecutionEngine, DistributedEngine
+from .execution import ExecutionEngine, DistributedEngine, SlurmEngine
 from .experiment import AlphaEvolveExperiment
 from .utils import read_file_from_gcs, write_file_to_gcs, delete_file_from_gcs, get_positive_int_env
 from .workers import SamplingWorker
@@ -42,8 +43,8 @@ class AlphaEvolveController:
     project_id: Google Cloud project ID.
     bucket_name: The name of the GCS bucket to use for storing experiment data.
     user_experiment_name: Identifier for the user optimization experiment.
-    evaluation_mode: The evaluation mode of the controller ('batch').
-    engine: The DistributedEngine instance managing Cloud Batch jobs and Pub/Sub notifications.
+    evaluation_mode: The evaluation mode of the controller ('batch' or 'slurm').
+    engine: The ExecutionEngine instance (DistributedEngine or SlurmEngine) managing jobs and Pub/Sub notifications.
   """
 
   def __init__(
@@ -64,7 +65,7 @@ class AlphaEvolveController:
     self.bucket_name = self.config.bucket_name
     self.user_experiment_name = self.config.user_experiment_name
     self.evaluation_mode = self.config.evaluation_mode
-    
+
     # Fallback for Client
     if client:
       self.client = client
@@ -78,24 +79,31 @@ class AlphaEvolveController:
           assistant=self.config.assistant,
           base_url=self.config.base_url,
       )
-    
-    # Create Engine in __init__
-    logger.info("ENGINE: Distributed (Pub/Sub + Cloud Batch) created by Controller in __init__")
-    batch_params = {}
-    if self.config.evaluation_machine_type.startswith("n1-"):
-      batch_params["accelerator_count"] = self.config.accelerator_count
-      batch_params["accelerator_type"] = self.config.accelerator_type
 
-    self.engine = DistributedEngine(
-        project_id=self.config.project_id,
-        batch_notification_sub=self.config.pubsub_subscription,
-        bucket_name=self.config.bucket_name,
-        programs_dir=self.config.programs_dir,
-        batch_params=batch_params,
-        user_experiment_name=self.config.user_experiment_name,
-        delete_succeeded_jobs=self.config.delete_succeeded_jobs,
-        deployment_name=self.config.deployment_name,
-    )
+    # Create Engine in __init__ based on evaluation_mode ('batch' or 'slurm')
+    if self.evaluation_mode == "slurm":
+      logger.info(
+          "ENGINE: SlurmEngine (Pub/Sub + Slurm REST API) created by Controller in __init__"
+      )
+      self.engine = SlurmEngine(config=self.config)
+    else:
+      logger.info(
+          "ENGINE: Distributed (Pub/Sub + Cloud Batch) created by Controller in __init__"
+      )
+      batch_params: Dict[str, Any] = {}
+      if self.config.evaluation_machine_type.startswith("n1-"):
+        batch_params["accelerator_count"] = self.config.accelerator_count
+        batch_params["accelerator_type"] = self.config.accelerator_type
+      self.engine = DistributedEngine(
+          project_id=self.config.project_id,
+          batch_notification_sub=self.config.pubsub_subscription,
+          bucket_name=self.config.bucket_name,
+          programs_dir=self.config.programs_dir,
+          batch_params=batch_params,
+          user_experiment_name=self.config.user_experiment_name,
+          delete_succeeded_jobs=self.config.delete_succeeded_jobs,
+          deployment_name=self.config.deployment_name,
+      )
 
   async def run_loop(
       self,
@@ -113,7 +121,7 @@ class AlphaEvolveController:
       initial_program: The initial program content (required if experiment is None).
       experiment: Optional AlphaEvolveExperiment instance.
       num_samplers: Optional number of samplers to use.
-      
+
     Returns:
       The AlphaEvolveExperiment instance.
     """
@@ -191,12 +199,12 @@ class AlphaEvolveController:
                 run_settings["idle_timeout"] = f"{idle_hours * 3600}s"
 
         max_programs_evaluated = self.config.max_programs_evaluated
-        
+
         # Check for resume state on GCS
         experiment_data = read_file_from_gcs(self.bucket_name, f"{self.user_experiment_name}/current_experiment.json")
-            
+
         self.experiment = AlphaEvolveExperiment(self.client, evaluator_function, max_programs_evaluated)
-        
+
         if experiment_data:
             logger.info("Resuming experiment from GCS state.")
             self.experiment.session_name = experiment_data["session_name"]
@@ -209,7 +217,7 @@ class AlphaEvolveController:
                     logger.info("Deleting failed/unresumable experiment state file from GCS.")
                     delete_file_from_gcs(self.bucket_name, f"{self.user_experiment_name}/current_experiment.json")
                 raise e
-            
+
             experiment_state = self.experiment.get_experiment().get("state")
             if experiment_state == "COMPLETED":
                 logger.info("Experiment is completed. No further action can be taken to resume it.")
@@ -222,7 +230,7 @@ class AlphaEvolveController:
             except Exception as e:
                 logger.error("Failed to create experiment: %s", e)
                 raise Exception(f"Failed to create experiment at AlphaEvolve API. Please verify that your Engine and Session are correctly configured, and that your GCP project is allow-listed to access AlphaEvolve. Details: {e}") from e
-            
+
             try:
                 self.experiment.create_initial_program(initial_program)
             except Exception as e:
@@ -244,24 +252,24 @@ class AlphaEvolveController:
                     raise Exception(error_msg) from e
             self.experiment.start_experiment()
             logger.info("Experiment started: %s", self.experiment.experiment_name)
-            
+
             current_experiment = {
                 "session_name": self.experiment.session_name,
                 "experiment_name": self.experiment.experiment_name,
                 "initial_program": initial_program,
             }
             write_file_to_gcs(self.bucket_name, f"{self.user_experiment_name}/current_experiment.json", json.dumps(current_experiment))
- 
+
     # Now we definitely have an experiment and a client in self.
-    
+
     if num_samplers is None:
         num_samplers = self.config.num_samplers
-    
+
     poll_interval = self.config.poll_interval
-        
+
     evaluator_func = self.experiment.evaluator_client
     client_evaluator_method = evaluator_func.__name__
-    
+
     try:
         function_file = inspect.getfile(evaluator_func)
         client_evaluator_script = os.path.splitext(function_file)[0]
@@ -269,26 +277,43 @@ class AlphaEvolveController:
         logger.warning("Could not determine evaluator script path via inspect: %s", e)
         client_evaluator_script = None
 
-    logger.info("Updating batch_params in run_loop")
-    self.engine.batch_params.update({
-        "client_evaluator_script": client_evaluator_script,
-        "client_evaluator_method": client_evaluator_method,
-        "region": self.config.region,
-    })
+    logger.info("Configuring engine evaluator metadata in run_loop")
+    self.engine.configure_evaluator(
+        client_evaluator_script=client_evaluator_script,
+        client_evaluator_method=client_evaluator_method,
+        region=self.config.region,
+    )
 
-    # Initialize the engine
-    await self.engine.start(self.experiment)
+    # Register graceful shutdown signal handlers so child Slurm jobs are cancelled on SIGTERM/SIGINT.
+    stop_event = asyncio.Event()
+    registered_signals: List[signal.Signals] = []
+    loop = asyncio.get_running_loop()
 
-    # Start the Sampler tasks
-    logger.info("Starting %d Sampler (polling) tasks.", num_samplers)
-    sampler_tasks = [
-        asyncio.create_task(SamplingWorker(self.experiment, self.engine, poll_interval=poll_interval).run())
-        for _ in range(num_samplers)
-    ]
+    def _handle_shutdown_signal(sig_name: str) -> None:
+      logger.warning("Received %s; initiating graceful controller shutdown.", sig_name)
+      stop_event.set()
 
+    sampler_tasks: List[asyncio.Task[Any]] = []
     try:
-      # Main wait loop until experiment criteria are met
-      while True:
+      for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+          loop.add_signal_handler(sig, _handle_shutdown_signal, sig.name)
+          registered_signals.append(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+          pass
+
+      # Initialize the engine
+      await self.engine.start(self.experiment)
+
+      # Start the Sampler tasks
+      logger.info("Starting %d Sampler (polling) tasks.", num_samplers)
+      sampler_tasks = [
+          asyncio.create_task(SamplingWorker(self.experiment, self.engine, poll_interval=poll_interval).run())
+          for _ in range(num_samplers)
+      ]
+
+      # Main wait loop until experiment criteria are met or termination signal arrives
+      while not stop_event.is_set():
         # Monitor sampler tasks liveness and auto-restart dead ones
         for i, task in enumerate(sampler_tasks):
           if task.done():
@@ -315,21 +340,28 @@ class AlphaEvolveController:
             logger.info("Deleting failed experiment state file from GCS.")
             delete_file_from_gcs(self.bucket_name, f"{self.user_experiment_name}/current_experiment.json")
           raise e
-        await asyncio.sleep(15)
+        try:
+          await asyncio.wait_for(stop_event.wait(), timeout=15)
+        except asyncio.TimeoutError:
+          pass
 
     finally:
+      for sig in registered_signals:
+        try:
+          loop.remove_signal_handler(sig)
+        except (NotImplementedError, RuntimeError, ValueError):
+          pass
       # Graceful shutdown
       logger.info("Shutting down controller...")
 
-      # Stop samplers
+      # Stop samplers and wait for in-flight dispatches to unwind before
+      # stopping the engine so no Slurm jobs are orphaned.
       for task in sampler_tasks:
         task.cancel()
+      await asyncio.gather(*sampler_tasks, return_exceptions=True)
 
       # Stop the engine
       await self.engine.stop()
-
-      # Clean up tasks
-      await asyncio.gather(*sampler_tasks, return_exceptions=True)
       logger.info("All workers and samplers terminated.")
 
   def list_programs(self, params: Dict[str, Any]):

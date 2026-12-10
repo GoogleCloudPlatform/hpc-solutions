@@ -36,12 +36,18 @@ AlphaEvolve evolves the `get_training_config()` function inside `main.py`. The s
 
 ## Step 1: Pre-Cache Model & Dataset via Cloud Build (One-Time Setup)
 
-Before deploying the experiment container, submit the dedicated Cloud Build caching pipeline to download `google/gemma-4-E2B-it` and `NousResearch/hermes-function-calling-v1` from Hugging Face and permanently cache them inside your experiment's read-only GCS data directory (`gs://alpha-evolve/llm-lora-gpu/data/model_cache/`). This allows ephemeral Cloud Batch worker VMs to load weights instantly from local disk without hitting Hugging Face authentication or internet bandwidth limits.
+Before deploying the experiment container, submit the dedicated Cloud Build
+caching pipeline to download `google/gemma-4-E2B-it` and
+`NousResearch/hermes-function-calling-v1` from Hugging Face and permanently
+cache them inside your experiment's read-only GCS data directory
+(`gs://<YOUR_GCS_BUCKET>/llm-lora-gpu/data/model_cache/`). This allows
+ephemeral Cloud Batch worker VMs to load weights instantly from local disk
+without hitting Hugging Face authentication or internet bandwidth limits.
 
 ```bash
 gcloud builds submit --config user_examples/llm_fine_tuning_cloud_batch/cache-build.yaml \
   --project=<YOUR_PROJECT_ID> \
-  --substitutions=_BUCKET_NAME="alpha-evolve/llm-lora-gpu/data",_HF_TOKEN="hf_your_huggingface_token_here" \
+  --substitutions=_BUCKET_NAME="<YOUR_GCS_BUCKET>",_BUCKET_PREFIX="llm-lora-gpu/data",_HF_TOKEN="hf_your_huggingface_token_here" \
   --no-source
 ```
 

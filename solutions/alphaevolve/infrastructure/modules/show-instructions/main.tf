@@ -15,7 +15,10 @@
  */
 
 locals {
-  banner = <<-EOT
+  login_vm_hint = var.slurm_cluster_name != "" ? "${var.slurm_cluster_name}-login-001" : "<slurm-login-vm>"
+  zone_flag     = var.zone != "" ? " --zone=${var.zone}" : " --zone=<zone>"
+
+  batch_banner = <<-EOT
 
 \033[1;33m====================================================================\033[0m
 \033[1;32m==== How to run your experiment in the Notebook ====\033[0m
@@ -29,17 +32,41 @@ Please open the Jupyter Notebook and follow these steps under the 'Show how chan
    This will dynamically load all of your GCS environment variables!
 \033[1;33m====================================================================\033[0m
 EOT
+
+  slurm_banner = <<-EOT
+
+\033[1;33m====================================================================\033[0m
+\033[1;32m==== How to run your AlphaEvolve experiment on Slurm ====\033[0m
+All configurations have been saved to GCS under: \033[1;34mgs://${var.bucket_name}/${var.user_experiment_name}/\033[0m
+
+1. Connect to the private Slurm login node over IAP SSH:
+   \033[1;36mgcloud compute ssh ${local.login_vm_hint}${local.zone_flag} --tunnel-through-iap\033[0m
+2. Submit the containerized controller job (connects to slurmrestd via JWT):
+   \033[1;36msbatch /opt/alphaevolve/controller-slurm.sh ${var.user_experiment_name}\033[0m
+3. Check job status with \033[1;36msqueue --me\033[0m and monitor trajectories in Colab Enterprise
+   by selecting experiment \033[1;36m'${var.user_experiment_name}'\033[0m.
+\033[1;33m====================================================================\033[0m
+EOT
+
+  banner = var.evaluation_mode == "slurm" ? local.slurm_banner : local.batch_banner
 }
 
 resource "terraform_data" "display_instructions" {
   input = {
     bucket_name          = var.bucket_name
     user_experiment_name = var.user_experiment_name
+    evaluation_mode      = var.evaluation_mode
+    slurm_cluster_name   = var.slurm_cluster_name
+    zone                 = var.zone
   }
 
   provisioner "local-exec" {
     command = <<-EOT
-      printf '%b\n' "${local.banner}" > /dev/tty 2>&1 || printf '%b\n' "${local.banner}"
+      printf '%b\n' "$BANNER" > /dev/tty 2>&1 || printf '%b\n' "$BANNER"
     EOT
+
+    environment = {
+      BANNER = local.banner
+    }
   }
 }

@@ -24,6 +24,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from typing import Any, Dict, List, Optional, Tuple
@@ -39,7 +40,7 @@ try:
 except ImportError:
     nest_asyncio = None
 
-from alpha_evolve.cloud_evaluator import run_worker
+from alpha_evolve.cloud_evaluator import get_mpi_rank, is_primary_mpi_rank, run_worker
 from alpha_evolve.config import ControllerConfig, EvaluatorConfig, BaseExperimentConfig
 from alpha_evolve.controller import AlphaEvolveController
 from alpha_evolve.models import parse_models_from_env
@@ -275,9 +276,14 @@ def run_evaluator(experiment_dir: Optional[str] = None):
     job_id = eval_config.job_id
     candidate_id = eval_config.candidate_program_id
 
-    # Configure stdout logging and optional GCS file logging
+    # Configure stdout logging and optional GCS file logging (primary MPI rank
+    # only to avoid concurrent GCSFuse append ESTALE errors across ranks).
     handlers: List[logging.Handler] = [logging.StreamHandler(sys.stdout)]
-    if eval_config.mount_path and eval_config.user_experiment_name:
+    if (
+        eval_config.mount_path
+        and eval_config.user_experiment_name
+        and is_primary_mpi_rank()
+    ):
         logs_dir = os.path.join(eval_config.mount_path, eval_config.user_experiment_name, "logs")
         try:
             os.makedirs(logs_dir, exist_ok=True)
@@ -286,9 +292,13 @@ def run_evaluator(experiment_dir: Optional[str] = None):
         except Exception:
             pass
 
+    mpi_rank = get_mpi_rank()
+    rank_tag = (
+        f" rank={mpi_rank.replace('%', '%%')}" if mpi_rank is not None else ""
+    )
     logging.basicConfig(
         level=logging.INFO,
-        format=f"[Evaluator {job_id}] %(asctime)s [%(levelname)s] %(message)s",
+        format=f"[Evaluator {job_id}{rank_tag}] %(asctime)s [%(levelname)s] %(message)s",
         handlers=handlers,
         force=True,
     )
@@ -299,77 +309,119 @@ def run_evaluator(experiment_dir: Optional[str] = None):
     logger.info("Initializing AlphaEvolve Candidate Evaluator...")
 
     # 1. Locate and load experiment specification
-    exp_dir = locate_experiment_dir(eval_config, experiment_dir)
-    spec = load_experiment_spec(exp_dir)
+    source_exp_dir = locate_experiment_dir(eval_config, experiment_dir)
+    spec = load_experiment_spec(source_exp_dir)
 
     candidate_dir = eval_config.candidate_dir
 
-    # 2. Copy candidate files to the experiment workspace if candidate_dir exists
-    if os.path.isdir(candidate_dir):
-        logger.info("Copying candidate generated code from %s to %s...", candidate_dir, exp_dir)
-        for item in os.listdir(candidate_dir):
-            if item != "program_candidate_result.json":
-                src_item = os.path.join(candidate_dir, item)
-                dst_item = exp_dir / item
-                try:
-                    if os.path.isdir(src_item):
-                        shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-                    else:
-                        shutil.copy2(src_item, dst_item)
-                except Exception as e:
-                    logger.warning("Could not copy candidate file %s: %s", src_item, e)
+    # Isolate into a writable local workspace when the source directory is
+    # read-only (e.g. Apptainer `:ro` bind) or is the shared GCS mount path.
+    shared_source_dir = (
+        (Path(eval_config.mount_path) / eval_config.user_experiment_name / "source").resolve()
+        if eval_config.mount_path and eval_config.user_experiment_name
+        else None
+    )
+    needs_isolation = (not os.access(source_exp_dir, os.W_OK)) or (
+        shared_source_dir is not None and source_exp_dir == shared_source_dir
+    )
+    temp_work_root: Optional[Path] = None
+    prev_cwd = os.getcwd()
+    exp_dir = source_exp_dir
+    try:
+        if needs_isolation:
+            temp_work_root = Path(tempfile.mkdtemp(prefix="ae_eval_ws_"))
+            exp_dir = temp_work_root / "experiment"
+            logger.info(
+                "Copying read-only/shared experiment dir %s to isolated workspace %s...",
+                source_exp_dir,
+                exp_dir,
+            )
+            shutil.copytree(source_exp_dir, exp_dir)
+            os.chmod(exp_dir, os.stat(exp_dir).st_mode | 0o700)
+            for root, dirs, files in os.walk(exp_dir):
+                for d in dirs:
+                    p = os.path.join(root, d)
+                    if not os.path.islink(p):
+                        os.chmod(p, os.stat(p).st_mode | 0o700)
+                for f in files:
+                    p = os.path.join(root, f)
+                    if not os.path.islink(p):
+                        os.chmod(p, os.stat(p).st_mode | 0o200)
 
-    # 3. Switch working directory to exp_dir so relative file paths in evaluator and make work
-    os.chdir(str(exp_dir))
-    if str(exp_dir) not in sys.path:
-        sys.path.insert(0, str(exp_dir))
+        # 2. Copy candidate files to the experiment workspace if candidate_dir exists
+        if os.path.isdir(candidate_dir):
+            logger.info("Copying candidate generated code from %s to %s...", candidate_dir, exp_dir)
+            for item in os.listdir(candidate_dir):
+                if item not in ("program_candidate_result.json", "exit_status.txt"):
+                    src_item = os.path.join(candidate_dir, item)
+                    dst_item = exp_dir / item
+                    try:
+                        if os.path.isdir(src_item):
+                            shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
+                        else:
+                            shutil.copy2(src_item, dst_item)
+                    except Exception as e:
+                        logger.warning("Could not copy candidate file %s: %s", src_item, e)
 
-    # 4. If Makefile exists in the experiment directory, compile the code
-    makefile = exp_dir / "Makefile"
-    if makefile.is_file():
-        logger.info("Found Makefile in %s. Running 'make all'...", exp_dir)
-        res = subprocess.run(["make", "-C", str(exp_dir), "all"], capture_output=True, text=True)
-        if res.returncode != 0:
-            logger.error("Build failed in %s:\nSTDOUT: %s\nSTDERR: %s", exp_dir, res.stdout, res.stderr)
-            # Write build failure result payload
-            program_candidate_file = os.path.join(candidate_dir, "program_candidate_data.json")
-            program_name = "unknown"
-            lock_token = ""
-            if os.path.exists(program_candidate_file):
-                with open(program_candidate_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    program_name = data.get("name", "unknown")
-                    lock_token = data.get("lockToken", "")
+        # 3. Switch working directory to exp_dir so relative file paths in evaluator and make work
+        os.chdir(str(exp_dir))
+        if str(exp_dir) not in sys.path:
+            sys.path.insert(0, str(exp_dir))
 
-            primary_metric = spec.get("primary_metric", "score")
-            payload = {
-                "name": program_name,
-                "lockToken": lock_token,
-                "evaluation": {
-                    "scores": {"scores": [{"metric": primary_metric, "score": None}]},
-                    "insights": {
-                        "insights": [
-                            {
-                                "label": "COMPILATION_ERROR",
-                                "text": f"Build failed with return code {res.returncode}:\n{res.stdout}\n{res.stderr}",
-                            }
-                        ]
-                    },
-                },
-                "eval_time": 0.0,
-                "task_index": job_id,
-            }
-            result_file_path = os.path.join(candidate_dir, "program_candidate_result.json")
-            with open(result_file_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=4)
-            logger.info("Compilation error written to %s. Worker exiting.", result_file_path)
-            return
+        # 4. If Makefile exists in the experiment directory, compile the code
+        makefile = exp_dir / "Makefile"
+        if makefile.is_file():
+            logger.info("Found Makefile in %s. Running 'make all'...", exp_dir)
+            res = subprocess.run(["make", "-C", str(exp_dir), "all"], capture_output=True, text=True)
+            if res.returncode != 0:
+                logger.error("Build failed in %s:\nSTDOUT: %s\nSTDERR: %s", exp_dir, res.stdout, res.stderr)
+                if is_primary_mpi_rank():
+                    # Write build failure result payload
+                    program_candidate_file = os.path.join(candidate_dir, "program_candidate_data.json")
+                    program_name = "unknown"
+                    lock_token = ""
+                    if os.path.exists(program_candidate_file):
+                        with open(program_candidate_file, "r", encoding="utf-8") as f:
+                            data = json.load(f)
+                            program_name = data.get("name", "unknown")
+                            lock_token = data.get("lockToken", "")
 
-    # 5. Dynamically import evaluator function
-    evaluator_func, _ = load_evaluator_function(exp_dir, spec)
+                    primary_metric = spec.get("primary_metric", "score")
+                    payload = {
+                        "name": program_name,
+                        "lockToken": lock_token,
+                        "evaluation": {
+                            "scores": {"scores": [{"metric": primary_metric, "score": None}]},
+                            "insights": {
+                                "insights": [
+                                    {
+                                        "label": "COMPILATION_ERROR",
+                                        "text": f"Build failed with return code {res.returncode}:\n{res.stdout}\n{res.stderr}",
+                                    }
+                                ]
+                            },
+                        },
+                        "eval_time": 0.0,
+                        "task_index": job_id,
+                    }
+                    result_file_path = os.path.join(candidate_dir, "program_candidate_result.json")
+                    with open(result_file_path, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, indent=4)
+                    logger.info("Compilation error written to %s. Worker exiting.", result_file_path)
+                return
 
-    # 6. Execute evaluation via standard cloud_evaluator worker
-    run_worker(evaluator_func, eval_config)
+        # 5. Dynamically import evaluator function
+        evaluator_func, _ = load_evaluator_function(exp_dir, spec)
+
+        # 6. Execute evaluation via standard cloud_evaluator worker
+        run_worker(evaluator_func, eval_config)
+    finally:
+        if temp_work_root is not None:
+            try:
+                os.chdir(prev_cwd)
+            except OSError:
+                pass
+            shutil.rmtree(temp_work_root, ignore_errors=True)
 
 
 def main():

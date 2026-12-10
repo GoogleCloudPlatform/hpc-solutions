@@ -344,14 +344,20 @@ class BatchClient:
       except Exception as e:
         logger.error("An unexpected error occurred while deleting the job: %s", e)
 
-    def get_job_status(self, job_name: str) -> dict:
+    delete_job = delete_batch_job
+
+    def get_job_status(
+        self, job_name: str, slurm_job_id: Optional[str] = None
+    ) -> dict:
       """Retrieves execution status events and exit code details for a job.
       
       Args:
         job_name: Full resource name of the job (projects/.../locations/.../jobs/...).
+        slurm_job_id: Unused; accepted for JobClient protocol parity.
       Returns:
         dict containing is_spot_preemption (bool), exit_code, and description.
       """
+      del slurm_job_id
       try:
         job = self.client.get_job(name=job_name)
         is_spot_preemption = False

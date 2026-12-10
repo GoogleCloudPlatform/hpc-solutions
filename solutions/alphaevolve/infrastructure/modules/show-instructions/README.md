@@ -58,7 +58,10 @@ No modules.
 | Name | Description | Type | Default | Required |
 | ---- | ----------- | ---- | ------- | :------: |
 | <a name="input_bucket_name"></a> [bucket\_name](#input\_bucket\_name) | Target GCS bucket name where experiment configurations are stored. | `string` | n/a | yes |
+| <a name="input_evaluation_mode"></a> [evaluation\_mode](#input\_evaluation\_mode) | Evaluation execution mode ('batch' or 'slurm'). | `string` | `"batch"` | no |
+| <a name="input_slurm_cluster_name"></a> [slurm\_cluster\_name](#input\_slurm\_cluster\_name) | Optional Slurm cluster name used to render login-node SSH instructions in 'slurm' mode. | `string` | `""` | no |
 | <a name="input_user_experiment_name"></a> [user\_experiment\_name](#input\_user\_experiment\_name) | The user experiment name. | `string` | n/a | yes |
+| <a name="input_zone"></a> [zone](#input\_zone) | Optional GCP zone used to render login-node SSH instructions in 'slurm' mode. | `string` | `""` | no |
 
 ## Outputs
 

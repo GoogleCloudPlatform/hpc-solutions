@@ -20,11 +20,19 @@
 >     -   In **Scope 1 (Experiment-Only Teardown)**: Only delete active Cloud
 >         Batch jobs belonging to the specific `${USER_EXPERIMENT_NAME}` (or
 >         `${EXP_DEPLOYMENT_NAME}`) being destroyed—do not touch jobs belonging
->         to other AlphaEvolve experiments or non-AlphaEvolve workloads.
+>         to other AlphaEvolve experiments or non-AlphaEvolve workloads. If the
+>         target workspace directory in `../deployment/` is a Slurm deployment
+>         (`ae-slm-*`), **stop** and switch to `alphaevolve-slurm-deployer`
+>         instead of assuming `gcloud batch jobs list` covers its active jobs.
 >     -   In **Scope 2 (Full Teardown)**: Only delete active Cloud Batch jobs
 >         belonging to the AlphaEvolve experiment deployment(s) being torn
 >         down—never indiscriminately delete unrelated Cloud Batch jobs in the
->         project.
+>         project. If **any** Slurm workspace (`ae-slm-*`) is present under
+>         `../deployment/`, **block `gcluster destroy` on `alpha-evolve-infra`**
+>         until every `ae-slm-*` deployment has its Slurm jobs canceled via
+>         `scancel` on its login node and is destroyed via
+>         `alphaevolve-slurm-deployer` (Slurm deployments share
+>         `alpha-evolve-infra-batch-notifications` and `ctrl-sa`).
 
 Immediately run the read-only inspection commands (steps 1 and 2 below) to list
 deployed workspaces in `../deployment/` and check for active Cloud Batch jobs
@@ -99,10 +107,14 @@ gcluster destroy ../deployment/<experiment_workspace_dir> --auto-approve
         `gs://${BUCKET_NAME}/${USER_EXPERIMENT_NAME}/current_experiment.json`
         **first**, before any `gcluster destroy` call. Do not delete
         non-AlphaEvolve Cloud Batch jobs in the project.
-    -   **Step B**: Destroy **all** `alpha-evolve-experiment` deployment
-        workspaces **second**. Because experiment deployments reference the
-        shared Pub/Sub topic, shared Artifact Registry base image, and shared
-        GCS bucket resources, tearing down experiments before base
+    -   **Step B**: Destroy **all** `alpha-evolve-experiment` (`ae-exp-*`)
+        deployment workspaces **second**, and confirm zero Slurm (`ae-slm-*`)
+        workspaces remain (if any `ae-slm-*` workspace exists, pause before Step
+        C so its active Slurm jobs can be canceled with `scancel` and the Slurm
+        deployment destroyed first via `alphaevolve-slurm-deployer`). Because both
+        experiment modes reference the shared Pub/Sub topic, shared Artifact
+        Registry base image, controller service account (`ctrl-sa`), and shared
+        GCS bucket resources, tearing down all experiments before base
         infrastructure prevents dependency or IAM cleanup conflicts.
     -   **Step C**: Destroy `alpha-evolve-infra` **third**.
 2.  **Explain What This Destroys**:

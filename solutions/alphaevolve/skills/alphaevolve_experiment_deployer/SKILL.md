@@ -1,15 +1,18 @@
 ---
 name: alphaevolve-experiment-deployer
 description: >-
-  Deploy, validate, run, monitor, clean up, and tear down AlphaEvolve
-  evolutionary code optimization experiments on Google Cloud using Cluster
-  Toolkit (gcluster), Cloud Batch, and Vertex AI. Use when a user wants to
-  deploy AlphaEvolve infrastructure, build and stage a custom or pre-packaged
-  experiment, run headless validation and smoke tests without opening Colab,
-  inspect or reset smoke-test artifacts, or destroy experiment and
-  infrastructure deployments. Don't use for designing or scaffolding new
-  experiment codebases, EVOLVE-BLOCK instrumentation, or offline Docker
-  dry-runs before cloud deployment (use alphaevolve-experiment-creator).
+  Deploy, validate, run, monitor, clean up, and tear down AlphaEvolve shared
+  base infrastructure and Cloud Batch evolutionary code optimization experiments
+  on Google Cloud using Cluster Toolkit (gcluster), Cloud Batch, and Vertex AI.
+  Use when a user wants to deploy AlphaEvolve base infrastructure, build and
+  stage a custom or pre-packaged Cloud Batch experiment, run headless Cloud
+  Batch validation and smoke tests without opening Colab, inspect or reset
+  smoke-test artifacts, or destroy Cloud Batch experiment and infrastructure
+  deployments. Don't use for designing or scaffolding new experiment codebases,
+  EVOLVE-BLOCK instrumentation, or offline Docker dry-runs before cloud
+  deployment (use alphaevolve-experiment-creator), or for deploying, validating,
+  or tearing down Slurm-backed AlphaEvolve clusters via
+  alpha-evolve-slurm.yaml (use alphaevolve-slurm-deployer).
 ---
 
 # AlphaEvolve Experiment Deployer
@@ -41,8 +44,12 @@ directory rather than assuming all files share the same directory as `SKILL.md`:
         -   `alpha-evolve-deployment.yaml` (global environment variables)
         -   `alpha-evolve-infra.yaml` (Stage 1 shared base infrastructure
             blueprint)
-        -   `alpha-evolve-experiment.yaml` (Stage 2 per-experiment software
-            environment blueprint)
+        -   `alpha-evolve-experiment.yaml` (Stage 2 per-experiment Cloud Batch
+            blueprint managed by this skill)
+        -   `alpha-evolve-slurm.yaml` (alternative Stage 2 standalone Slurm v6
+            cluster blueprint sharing `alpha-evolve-infra.yaml`; managed by
+            `alphaevolve-slurm-deployer`, documented in
+            `blueprints/alphaevolve/README.md`)
         -   `build/cloud-build.yaml.tfpl` (Cloud Build container build template)
     -   **Important**: Whenever executing `gcluster deploy` or `gcluster
         destroy`, always run from `<hpc-solutions-root>/blueprints/alphaevolve/`
@@ -59,7 +66,10 @@ directory rather than assuming all files share the same directory as `SKILL.md`:
             (companion `alphaevolve-experiment-creator` skill for designing,
             scaffolding, and offline-testing custom experiments)
         -   `solutions/alphaevolve/skills/alphaevolve_experiment_deployer/SKILL.md`
-            (this deployment skill)
+            (this Cloud Batch and shared base-infrastructure deployment skill)
+        -   `solutions/alphaevolve/skills/alphaevolve_slurm_deployer/SKILL.md`
+            (companion `alphaevolve-slurm-deployer` skill for
+            `alpha-evolve-slurm.yaml` deployments)
         -   `solutions/alphaevolve/CREATE_EXPERIMENT.md`
             (`https://github.com/GoogleCloudPlatform/hpc-solutions/blob/main/solutions/alphaevolve/CREATE_EXPERIMENT.md`
             - detailed reference guide for authoring experiments)
@@ -69,7 +79,8 @@ directory rather than assuming all files share the same directory as `SKILL.md`:
         -   `solutions/alphaevolve/google_framework/notebook/run_notebook.ipynb`
             (experiment runner notebook)
         -   `solutions/alphaevolve/infrastructure/batch_configs/validation-batch.yaml`
-            and `controller-batch.yaml`
+            and `controller-batch.yaml` (Slurm runtime scripts live separately
+            under `solutions/alphaevolve/infrastructure/slurm_configs/`)
         -   `solutions/alphaevolve/tools/monitoring/ae_monitor.py` (CLI
             monitoring and post-processing tool)
 
@@ -182,10 +193,15 @@ AlphaEvolve uses a two-stage Cluster Toolkit blueprint architecture located in
 `v1.108.0` or later):
 
 -   **Stage 1 (`alpha-evolve-infra.yaml`)**: Deployed once per GCP project to
-    provision shared foundational resources.
--   **Stage 2 (`alpha-evolve-experiment.yaml`)**: Deployed per experiment
-    (supports N concurrent isolated experiments on the same base
-    infrastructure).
+    provision shared foundational resources (reused by both Cloud Batch and
+    Slurm deployments).
+-   **Stage 2 (`alpha-evolve-experiment.yaml`)**: Deployed per Cloud Batch
+    experiment (supports N concurrent isolated experiments on the same base
+    infrastructure). If the user asks to deploy on **Slurm**
+    (`alpha-evolve-slurm.yaml` / `evaluation_mode=slurm`), switch to the
+    companion `alphaevolve-slurm-deployer` skill (or
+    `blueprints/alphaevolve/README.md`) after Stage 1 base infrastructure is
+    ready instead of passing Slurm variables to `alpha-evolve-experiment.yaml`.
 
 ### Step 2.1: Ask the User About Base Infrastructure Status
 
@@ -334,10 +350,15 @@ after artifact cleanup:
         (`${INFRA_DEPLOYMENT_NAME}`), where the bucket is auto-mounted at
         `/data`.
 3.  **Stopping or Pausing an Active Run**:
-    -   To stop a running experiment cleanly, delete
+    -   To stop a running Cloud Batch experiment cleanly, delete
         `gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}/current_experiment.json`
         (and cancel any active Cloud Batch controller/worker jobs via
-        `gcloud batch jobs delete`).
+        `gcloud batch jobs delete`). Note that `ae_monitor.py` works with the
+        same API and GCS artifact layout for both Cloud Batch and Slurm runs
+        (and Colab Enterprise can inspect shared `/data` files, though its Cloud
+        Batch submission cells do not apply to Slurm), while stopping a Slurm
+        run requires `scancel` on the Slurm login node via
+        `alphaevolve-slurm-deployer`.
     -   Remind the user that while Cloud Batch worker VMs only run during active
         evaluations, the Colab Enterprise runtime (`n2-standard-4`) bills while
         active (with a 180-minute idle shutdown timeout) and should be stopped
@@ -353,9 +374,17 @@ first** whether they want to:
 
 -   **Scope 1: Destroy ONLY the Experiment Deployment
     (`alpha-evolve-experiment`)** while keeping the shared Base Infrastructure
-    (`alpha-evolve-infra`) intact for other or future experiments.
+    (`alpha-evolve-infra`) intact for other or future experiments. If the target
+    workspace is a Slurm deployment (`ae-slm-*`), stop and route to
+    `alphaevolve-slurm-deployer` (checking only Cloud Batch jobs will miss
+    active Slurm jobs).
 -   **Scope 2: Destroy BOTH the Experiment Deployment(s) AND the Shared Base
-    Infrastructure (`alpha-evolve-infra`)** for a full project teardown.
+    Infrastructure (`alpha-evolve-infra`)** for a full project teardown. Because
+    Slurm deployments (`ae-slm-*`) share `alpha-evolve-infra-batch-notifications`
+    and `ctrl-sa`, do **not** destroy `alpha-evolve-infra` while any `ae-slm-*`
+    workspace remains in `../deployment/` — cancel active Slurm jobs (`scancel`)
+    and tear down every `ae-slm-*` deployment first via
+    `alphaevolve-slurm-deployer`.
 
 Read and follow the
 [resource teardown and destruction commands](references/resource_teardown.md)

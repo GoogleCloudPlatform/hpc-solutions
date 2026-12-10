@@ -34,6 +34,29 @@ from .utils import (
 
 logger = logging.getLogger(__name__)
 
+_MPI_RANK_ENV_VARS = (
+    "PMIX_RANK",
+    "OMPI_COMM_WORLD_RANK",
+    "PMI_RANK",
+    "RANK",
+    "SLURM_PROCID",
+)
+
+
+def get_mpi_rank() -> Optional[str]:
+  """Returns the current MPI rank string if launched under MPI, else None."""
+  for var in _MPI_RANK_ENV_VARS:
+    val = os.getenv(var)
+    if val is not None and val.strip() != "":
+      return val.strip()
+  return None
+
+
+def is_primary_mpi_rank() -> bool:
+  """Returns True on rank 0 or outside MPI so only one rank writes result files."""
+  rank = get_mpi_rank()
+  return rank is None or rank == "0"
+
 
 def run_worker(evaluator: Callable[[], Dict[str, Any]], evaluator_config: Optional[EvaluatorConfig] = None):
   """Pulls an evaluation task, runs the evaluation, and stores the results.
@@ -70,7 +93,10 @@ def run_worker(evaluator: Callable[[], Dict[str, Any]], evaluator_config: Option
       evaluation = evaluator()
       eval_time = time.time() - start_eval
 
-      logger.info("Evaling done for %s: %s", evaluator_config.candidate_program_id, evaluation)
+      if is_primary_mpi_rank():
+        logger.info("Evaling done for %s: %s", evaluator_config.candidate_program_id, evaluation)
+      else:
+        logger.debug("Evaling done on non-primary MPI rank for %s: %s", evaluator_config.candidate_program_id, evaluation)
       evaluation = sanitize_evaluation_scores(evaluation)
 
       valid_keys = {"scores", "insights"}
@@ -92,6 +118,14 @@ def run_worker(evaluator: Callable[[], Dict[str, Any]], evaluator_config: Option
               ]
           },
       }
+
+    if not is_primary_mpi_rank():
+      logger.info(
+          "Skipping result file write on non-primary MPI rank for %s.",
+          evaluator_config.candidate_program_id,
+      )
+      logger.info("Worker finished.")
+      return
 
     # Prepare result payload
     payload = {
