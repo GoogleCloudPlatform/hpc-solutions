@@ -4,21 +4,22 @@ This module validates AlphaEvolve experiment configurations fail-fast as the fir
 
 ## Validations Performed
 
-1. **`user_experiment_name`**: Max 25 characters, lowercase alphanumeric and hyphens, no underscores.
-2. **`evaluation_mode`**: Must be `"batch"`.
-3. **`evaluator.Dockerfile`**: Must exist in the specified `example_dir` under `cloud_build_dir`.
-4. **`evaluation_provisioning_model`**: Must be `"STANDARD"`, `"SPOT"`, or `"FLEX_START"`.
-5. **DWS `FLEX_START` constraints**: Requires GPU accelerator or H4D machine family.
-6. **N1 accelerator rules**: Requires `accelerator_count > 0` and valid `accelerator_type` (`nvidia-tesla-t4`, `nvidia-tesla-p4`, `nvidia-tesla-v100`, `nvidia-tesla-p100`).
-7. **`max_duration`**: Integer hour between 1 and 24 inclusive.
-8. **`idle_timeout`**: Integer hour >= 1 and strictly less than `max_duration`.
-9. **`model`**: At most two models in mixture with optional weights between 0 and 1.
-10. **`num_samplers`**: Positive integer >= 1.
-11. **`concurrency`**: Positive integer >= 1.
-12. **`max_programs_generated`**: Positive integer >= 1.
-13. **`max_programs_evaluated`**: Positive integer >= 1.
-14. **`poll_interval`**: Positive number > 0.
-15. **`max_duration_seconds`**: Positive integer >= 1.
+1. **`user_experiment_name`**: Max 25 characters (`<= 15` in `slurm` mode), lowercase alphanumeric and hyphens, no underscores.
+2. **`evaluation_mode`**: Must be `"batch"` or `"slurm"`.
+3. **`slurm_cluster_name` / `slurm_partition`**: Required in `"slurm"` mode (`<= 10` and `<= 14` lowercase alphanumeric chars respectively; `slurm_partition` cannot be `"aectrl"`).
+4. **`evaluator.Dockerfile`**: Must exist in the specified `example_dir` under `cloud_build_dir`.
+5. **`evaluation_provisioning_model`**: Must be `"STANDARD"`, `"SPOT"`, or `"FLEX_START"`.
+6. **DWS `FLEX_START` constraints**: Requires GPU accelerator or H4D machine family.
+7. **N1 accelerator rules**: Requires `accelerator_count > 0` and valid `accelerator_type` (`nvidia-tesla-t4`, `nvidia-tesla-p4`, `nvidia-tesla-v100`, `nvidia-tesla-p100`).
+8. **`max_duration`**: Integer hour between 1 and 24 inclusive.
+9. **`idle_timeout`**: Integer hour >= 1 and strictly less than `max_duration`.
+10. **`model`**: At most two models in mixture with optional weights between 0 and 1.
+11. **`num_samplers`**: Positive integer >= 1.
+12. **`concurrency`**: Positive integer >= 1.
+13. **`max_programs_generated`**: Positive integer >= 1.
+14. **`max_programs_evaluated`**: Positive integer >= 1.
+15. **`poll_interval`**: Positive number > 0.
+16. **`max_duration_seconds`**: Positive integer >= 1.
 
 ## Usage
 
@@ -95,7 +96,7 @@ No modules.
 | <a name="input_cloud_build_dir"></a> [cloud\_build\_dir](#input\_cloud\_build\_dir) | Local path to the build directory containing the project files. | `string` | `""` | no |
 | <a name="input_concurrency"></a> [concurrency](#input\_concurrency) | Number of concurrent candidate programs AlphaEvolve will generate simultaneously. | `number` | `4` | no |
 | <a name="input_evaluation_machine_type"></a> [evaluation\_machine\_type](#input\_evaluation\_machine\_type) | Compute machine type for evaluation worker VMs. | `string` | `"n2-standard-4"` | no |
-| <a name="input_evaluation_mode"></a> [evaluation\_mode](#input\_evaluation\_mode) | Evaluation execution mode (only 'batch' is supported). | `string` | `"batch"` | no |
+| <a name="input_evaluation_mode"></a> [evaluation\_mode](#input\_evaluation\_mode) | Evaluation execution mode ('batch' or 'slurm'). | `string` | `"batch"` | no |
 | <a name="input_evaluation_provisioning_model"></a> [evaluation\_provisioning\_model](#input\_evaluation\_provisioning\_model) | VM provisioning model for Cloud Batch workers ('STANDARD', 'SPOT', or 'FLEX\_START'). | `string` | `"STANDARD"` | no |
 | <a name="input_evaluator_dockerfile_path"></a> [evaluator\_dockerfile\_path](#input\_evaluator\_dockerfile\_path) | Optional direct path to evaluator.Dockerfile. If omitted, constructed from cloud\_build\_dir/example\_dir. | `string` | `""` | no |
 | <a name="input_example_dir"></a> [example\_dir](#input\_example\_dir) | Relative path to the experiment example directory. | `string` | `""` | no |
@@ -107,6 +108,8 @@ No modules.
 | <a name="input_model"></a> [model](#input\_model) | AlphaEvolve Gemini model or mixture of models (e.g. 'gemini-3.8-flash' or 'gemini-3.8-flash:0.8,gemini-3.1-pro-preview:0.2'). | `string` | `"gemini-3.8-flash"` | no |
 | <a name="input_num_samplers"></a> [num\_samplers](#input\_num\_samplers) | Number of worker threads polling AlphaEvolve API for candidate programs. | `number` | `4` | no |
 | <a name="input_poll_interval"></a> [poll\_interval](#input\_poll\_interval) | Polling interval in seconds for querying the AlphaEvolve API. | `number` | `4` | no |
+| <a name="input_slurm_cluster_name"></a> [slurm\_cluster\_name](#input\_slurm\_cluster\_name) | Slurm cluster name (required when evaluation\_mode is 'slurm'; 1-10 lowercase alphanumeric characters starting with a letter). | `string` | `""` | no |
+| <a name="input_slurm_partition"></a> [slurm\_partition](#input\_slurm\_partition) | Slurm evaluator partition name (required when evaluation\_mode is 'slurm'; 1-14 lowercase alphanumeric characters starting with a letter). | `string` | `""` | no |
 | <a name="input_user_experiment_name"></a> [user\_experiment\_name](#input\_user\_experiment\_name) | The user-specified experiment name. | `string` | n/a | yes |
 
 ## Outputs

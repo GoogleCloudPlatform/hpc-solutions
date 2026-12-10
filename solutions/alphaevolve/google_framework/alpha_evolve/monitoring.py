@@ -573,6 +573,9 @@ class AlphaEvolveMonitor:
         self.experiment_name = experiment_name or config_vars.get("_USER_EXPERIMENT_NAME") or os.environ.get("_USER_EXPERIMENT_NAME")
         self.session_name = session_name or config_vars.get("_SESSION_NAME") or os.environ.get("_SESSION_NAME")
         self.bucket_name = b_name
+        self._controller_service_account_email = (
+            config_vars.get("_CONTROLLER_SERVICE_ACCOUNT_EMAIL") or ""
+        ).strip()
 
         if cache_ttl_seconds is not None:
             self.cache_ttl_seconds = float(cache_ttl_seconds)
@@ -1469,8 +1472,15 @@ class AlphaEvolveMonitor:
     def _get_vertex_ai_token(self) -> Tuple[str, str]:
         """Obtains an OAuth access token and project ID for Vertex AI calls.
 
-        Handles both Cloud Run environment (where instance service account is used directly)
-        and local developer environments (where impersonation of controller SA is used).
+        Handles both Cloud Run (using the instance service account directly)
+        and local developer environments (impersonating the controller SA).
+
+        Returns:
+          A (access_token, project_id) tuple.
+
+        Raises:
+          RuntimeError: If no GCP project ID can be determined from config,
+            environment, or Application Default Credentials.
         """
         import google.auth
         from google.auth.transport.requests import Request
@@ -1482,17 +1492,40 @@ class AlphaEvolveMonitor:
         if not creds.valid:
             creds.refresh(Request())
 
-        target_project = self.project_id or proj or "hpc-solutions-03"
+        invalid_placeholders = (
+            "gcp-project-id",
+            "your-gcp-project-id",
+            "## SET GCP PROJECT ID HERE ##",
+        )
+        configured_project = (self.project_id or "").strip()
+        if configured_project in invalid_placeholders:
+            configured_project = ""
+        adc_project = proj.strip() if isinstance(proj, str) else ""
+        target_project = configured_project or adc_project
+        if not target_project:
+            raise RuntimeError(
+                "GCP project ID could not be determined for Vertex AI. "
+                "Pass project_id, set _PROJECT_ID, or configure Application "
+                "Default Credentials with a default project."
+            )
 
         # Check if already authenticated as a service account (e.g. Cloud Run metadata service)
-        sa_email = getattr(creds, "service_account_email", "")
+        sa_email = getattr(creds, "service_account_email", "") or ""
         if "gserviceaccount.com" in sa_email:
             return creds.token, target_project
 
         # In developer workstation environment, impersonate controller SA to satisfy domain policies
-        controller_sa = os.environ.get(
-            "_CONTROLLER_SA",
-            f"ae-infra-ctrl-sa@{target_project}.iam.gserviceaccount.com",
+        default_sa = (
+            f"alpha-evolve-infra-ctrl-sa@{target_project}"
+            ".iam.gserviceaccount.com"
+        )
+        controller_sa = (
+            (os.environ.get("_CONTROLLER_SA") or "").strip()
+            or (
+                os.environ.get("_CONTROLLER_SERVICE_ACCOUNT_EMAIL") or ""
+            ).strip()
+            or self._controller_service_account_email
+            or default_sa
         )
         try:
             target_creds = impersonated_credentials.Credentials(

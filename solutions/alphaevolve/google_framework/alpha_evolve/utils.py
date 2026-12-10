@@ -26,8 +26,9 @@ import shutil
 import subprocess
 import threading
 
+from google.api_core import exceptions as google_exceptions
 from google.cloud import storage
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -375,6 +376,11 @@ def get_job_id_from_program_name(program_name: str, prefix: str) -> str:
   return clean_prefix
 
 
+def sanitize_slurm_candidate_id(candidate_id: str) -> str:
+  """Sanitizes a candidate ID for Slurm job_id and results.csv lookup."""
+  return re.sub(r"[^a-zA-Z0-9._-]", "-", candidate_id).strip(".-") or "unknown"
+
+
 def read_file_from_gcs(bucket_name, blob_name):
   """Reads a file from GCS and returns its content as a Python dictionary.
     
@@ -407,13 +413,20 @@ def read_file_from_gcs(bucket_name, blob_name):
     logger.error("Failed to parse JSON content. %s", e)
     return None
 
-def write_file_to_gcs(bucket_name: str, blob_name: str, data: str):
+def write_file_to_gcs(
+    bucket_name: str,
+    blob_name: str,
+    data: str,
+    *,
+    raise_on_error: bool = False,
+):
   """Writes a string data payload directly to a GCS bucket file.
-  
+
   Args:
     bucket_name: The name of the GCS bucket.
     blob_name: The name of the file to write.
     data: The string payload content.
+    raise_on_error: When True, re-raises upload exceptions instead of logging only.
   """
   storage_client = storage.Client()
   bucket = storage_client.bucket(bucket_name)
@@ -423,6 +436,27 @@ def write_file_to_gcs(bucket_name: str, blob_name: str, data: str):
     logger.info("Successfully wrote to GCS: gs://%s/%s", bucket_name, blob_name)
   except Exception as e:
     logger.error("Failed to write to GCS gs://%s/%s: %s", bucket_name, blob_name, e)
+    if raise_on_error:
+      raise
+
+def read_raw_text_from_gcs(bucket_name: str, blob_name: str) -> Optional[str]:
+  """Reads a blob from GCS as raw text, returning None if not found.
+
+  Propagates transient GCS/network exceptions so callers can distinguish
+  missing blobs from read failures and retry.
+  """
+  storage_client = storage.Client()
+  bucket = storage_client.bucket(bucket_name)
+  blob = bucket.blob(blob_name)
+  if not blob.exists():
+    logger.warning("File not found in GCS: gs://%s/%s", bucket_name, blob_name)
+    return None
+  try:
+    return blob.download_as_text()
+  except google_exceptions.NotFound:
+    logger.warning("File not found in GCS: gs://%s/%s", bucket_name, blob_name)
+    return None
+
 
 def delete_file_from_gcs(bucket_name: str, blob_name: str):
   """Deletes a file directly from a GCS bucket.
@@ -442,6 +476,27 @@ def delete_file_from_gcs(bucket_name: str, blob_name: str):
       logger.error("Failed to delete from GCS gs://%s/%s: %s", bucket_name, blob_name, e)
   else:
     logger.info("Skipped deletion, file not found: gs://%s/%s", bucket_name, blob_name)
+
+
+def delete_prefix_from_gcs(bucket_name: str, prefix: str) -> None:
+  """Deletes all blobs under a GCS prefix (directory)."""
+  clean_prefix = prefix if prefix.endswith("/") else f"{prefix}/"
+  try:
+    storage_client = storage.Client()
+    bucket = storage_client.bucket(bucket_name)
+    blobs = list(bucket.list_blobs(prefix=clean_prefix))
+    for blob in blobs:
+      try:
+        blob.delete()
+      except Exception as e:
+        logger.error("Failed to delete gs://%s/%s: %s", bucket_name, blob.name, e)
+  except Exception as e:
+    logger.error(
+        "Failed to list/delete GCS prefix gs://%s/%s: %s",
+        bucket_name,
+        clean_prefix,
+        e,
+    )
 
 def download_full_program_dir_gcs(bucket_name: str, programs_dir: str, job_id: str, dest_dir: str, user_experiment_name: str):
   """Downloads all files from a source prefix to a destination prefix within the same GCS bucket.

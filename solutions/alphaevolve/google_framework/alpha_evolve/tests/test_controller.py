@@ -289,11 +289,6 @@ async def test_run_loop_retains_batch_params(mock_write, mock_read, mock_env, mo
     mock_exp.stopping_criteria_met.side_effect = [True] 
     mock_exp.get_experiment.return_value = {"state": "RUNNING"}
 
-    c.engine = MagicMock()
-    c.engine.batch_params = {
-        "accelerator_count": 3,
-        "accelerator_type": "nvidia-tesla-t4"
-    }
     c.engine.start = MagicMock(return_value=asyncio.Future())
     c.engine.start.return_value.set_result(None)
     c.engine.stop = MagicMock(return_value=asyncio.Future())

@@ -150,7 +150,7 @@ steps:
     fi
 
     # 3. Check Controller Image
-    CONTROLLER_CONTENT_HASH=$$(find infrastructure/build/controller.Dockerfile infrastructure/batch_configs/eval-batch.yaml -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16)
+    CONTROLLER_CONTENT_HASH=$$(find infrastructure/build/controller.Dockerfile infrastructure/batch_configs/eval-batch.yaml infrastructure/slurm_configs/eval-slurm.sh -type f -exec sha256sum {} + | sort | sha256sum | cut -c1-16)
     CONTROLLER_HASH=$$(printf -- '%s-%s' "$$BASE_TAG" "$$CONTROLLER_CONTENT_HASH" | sha256sum | cut -c1-16)
     CTRL_REPO="${_REGION}-docker.pkg.dev/${_PROJECT_ID}/${_REPO_NAME}/${_USER_EXPERIMENT_NAME}-controller"
     CTRL_TAG="$$CTRL_REPO:$$CONTROLLER_HASH"

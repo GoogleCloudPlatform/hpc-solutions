@@ -16,38 +16,61 @@
 steps:
 - name: 'python:3.12-slim'
   entrypoint: 'bash'
+  env:
+  - '_BUCKET_NAME=${_BUCKET_NAME}'
+  - '_BUCKET_PREFIX=${_BUCKET_PREFIX}'
+  - '_HF_TOKEN=${_HF_TOKEN}'
   args:
   - '-c'
   - |
     pip install --quiet huggingface_hub datasets google-cloud-storage &&
-    python3 -c "
+    python3 - <<'PYEOF'
     import glob, os
     from huggingface_hub import snapshot_download
     from datasets import load_dataset
     from google.cloud import storage
 
-    bucket_name = '${_BUCKET_NAME}'
+    raw_bucket = os.environ.get('_BUCKET_NAME', '').strip()
+    if raw_bucket.startswith('gs://'):
+        raw_bucket = raw_bucket[5:]
+    raw_bucket = raw_bucket.strip('/')
+    if not raw_bucket:
+        raise ValueError(
+            'Missing _BUCKET_NAME substitution. '
+            'Pass --substitutions=_BUCKET_NAME=<YOUR_GCS_BUCKET>.'
+        )
+    if '/' in raw_bucket:
+        bucket_name, inline_prefix = raw_bucket.split('/', 1)
+        object_prefix = inline_prefix.strip('/')
+    else:
+        bucket_name = raw_bucket
+        object_prefix = os.environ.get('_BUCKET_PREFIX', '').strip('/')
+
+    prefix_slash = f'{object_prefix}/' if object_prefix else ''
+    model_prefix = f'{prefix_slash}model_cache/'
+    dataset_prefix = f'{prefix_slash}dataset_cache/'
+
     client = storage.Client()
     bucket = client.bucket(bucket_name)
 
-    print(f'Checking if model is cached in gs://{bucket_name}/model_cache/...')
-    blobs = list(bucket.list_blobs(prefix='model_cache/', max_results=1))
+    print(f'Checking if model is cached in gs://{bucket_name}/{model_prefix}...')
+    blobs = list(bucket.list_blobs(prefix=model_prefix, max_results=1))
     if blobs:
         print('Model already cached in GCS. Skipping download.')
     else:
         print('Downloading google/gemma-4-E2B-it from Hugging Face...')
-        hf_token = '${_HF_TOKEN}'
-        model_path = snapshot_download('google/gemma-4-E2B-it', token=hf_token if hf_token else None)
-        print(f'Uploading model weights to gs://{bucket_name}/model_cache/...')
+        hf_token = os.environ.get('_HF_TOKEN', '').strip()
+        model_path = snapshot_download('google/gemma-4-E2B-it', token=hf_token or None)
+        print(f'Uploading model weights to gs://{bucket_name}/{model_prefix}...')
         for filepath in glob.glob(f'{model_path}/**', recursive=True):
             if os.path.isfile(filepath):
                 rel = os.path.relpath(filepath, model_path)
-                blob = bucket.blob(f'model_cache/{rel}')
+                blob = bucket.blob(f'{model_prefix}{rel}')
                 blob.upload_from_filename(filepath)
         print('Model successfully uploaded.')
 
-    print(f'Checking if dataset is cached in gs://{bucket_name}/dataset_cache/...')
-    blobs = list(bucket.list_blobs(prefix='dataset_cache/', max_results=1))
+    print(f'Checking if dataset is cached in gs://{bucket_name}/{dataset_prefix}...')
+    blobs = list(bucket.list_blobs(prefix=dataset_prefix, max_results=1))
     if blobs:
         print('Dataset already cached in GCS. Skipping download.')
     else:
@@ -55,17 +78,18 @@ steps:
         ds = load_dataset('NousResearch/hermes-function-calling-v1', 'func_calling_singleturn', split='train')
         ds = ds.shuffle(seed=42).select(range(min(2500, len(ds))))
         ds.save_to_disk('/tmp/ds_cache')
-        print(f'Uploading dataset to gs://{bucket_name}/dataset_cache/...')
+        print(f'Uploading dataset to gs://{bucket_name}/{dataset_prefix}...')
         for filepath in glob.glob('/tmp/ds_cache/**', recursive=True):
             if os.path.isfile(filepath):
                 rel = os.path.relpath(filepath, '/tmp/ds_cache')
-                blob = bucket.blob(f'dataset_cache/{rel}')
+                blob = bucket.blob(f'{dataset_prefix}{rel}')
                 blob.upload_from_filename(filepath)
         print('Dataset successfully uploaded.')
-    "
+    PYEOF
 
 substitutions:
-  _BUCKET_NAME: alpha-evolve
+  _BUCKET_NAME: ''
+  _BUCKET_PREFIX: 'llm-lora-gpu/data'
   _HF_TOKEN: ''
 
 options:

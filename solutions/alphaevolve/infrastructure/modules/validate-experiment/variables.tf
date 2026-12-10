@@ -54,13 +54,25 @@ variable "evaluator_dockerfile_path" {
 }
 
 variable "evaluation_mode" {
-  description = "Evaluation execution mode (only 'batch' is supported)."
+  description = "Evaluation execution mode ('batch' or 'slurm')."
   type        = string
   default     = "batch"
   validation {
-    condition     = var.evaluation_mode == "batch"
-    error_message = "Invalid evaluation_mode '${var.evaluation_mode}'. Only 'batch' mode is supported."
+    condition     = contains(["batch", "slurm"], var.evaluation_mode)
+    error_message = "Invalid evaluation_mode '${var.evaluation_mode}'. Supported modes are: 'batch', 'slurm'."
   }
+}
+
+variable "slurm_cluster_name" {
+  description = "Slurm cluster name (required when evaluation_mode is 'slurm'; 1-10 lowercase alphanumeric characters starting with a letter)."
+  type        = string
+  default     = ""
+}
+
+variable "slurm_partition" {
+  description = "Slurm evaluator partition name (required when evaluation_mode is 'slurm'; 1-14 lowercase alphanumeric characters starting with a letter)."
+  type        = string
+  default     = ""
 }
 
 variable "evaluation_provisioning_model" {

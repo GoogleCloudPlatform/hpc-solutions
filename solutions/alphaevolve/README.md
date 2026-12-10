@@ -10,7 +10,7 @@ The **AlphaEvolve Solution** provides the Python framework, execution engine, ev
 
 Once you configure and deploy the solution, the actual AlphaEvolve optimization process runs as follows:
 1.  **Generation**: The controller invokes the AlphaEvolve API (backed by Gemini) to propose code candidates based on a target metric and previous successful runs.
-2.  **Evaluation**: Candidates are evaluated for correctness and performance in parallel as Cloud Batch jobs.
+2.  **Evaluation**: Candidates are evaluated for correctness and performance in parallel as **Cloud Batch** or **Slurm** jobs.
 3.  **Storage**: Generated candidate files, source code revisions, and numeric test metrics are archived in a secure Google Cloud Storage (GCS) bucket.
 4.  **Feedback**: Results and insight logs are fed back to the AlphaEvolve API, allowing it to learn from successes and failures and intelligently sample better code in the next generation.
 
@@ -28,8 +28,10 @@ solutions/alphaevolve/
 │   ├── alpha_evolve/          # Framework package (controller, workers, client, config)
 │   │   ├── runner.py          # Unified entrypoint for controller & evaluator workers
 │   │   ├── controller.py      # Experiment controller & evolutionary loop
-│   │   ├── cloud_evaluator.py # Batch evaluator worker logic
+│   │   ├── cloud_evaluator.py # Evaluator worker logic (Batch & Slurm, MPI rank guard)
 │   │   ├── cloud_batch.py     # Cloud Batch client & job submission
+│   │   ├── slurm.py           # Slurm REST (`slurmrestd`) client & job submission
+│   │   ├── execution.py       # Execution engines (Cloud Batch & Slurm + watchdog)
 │   │   └── ...
 │   ├── notebook/              # Interactive Jupyter notebooks for Colab Enterprise
 │   │   └── run_notebook.ipynb
@@ -59,7 +61,7 @@ solutions/alphaevolve/
 ├── tools/                     # Observability and interactive tools
 │   ├── ae_shell.py            # Interactive CLI shell for inspecting experiment runs
 │   └── monitoring/            # Real-time web dashboard & lineage tree visualizer
-├── infrastructure/            # Base Dockerfiles and Batch execution templates
+├── infrastructure/            # Base Dockerfiles, Batch templates, and Slurm scripts (`slurm_configs/`)
 └── CREATE_EXPERIMENT.md       # Guide for authoring custom optimization problems
 ```
 
@@ -123,6 +125,10 @@ Now you can connect to Vertex AI Colab Enterprise and run the experiment.
     * You can monitor candidate scores and progress directly in the notebook cell execution output, specifically by executing cells under the 'Process Results Plot Optimization' section.
 6.  **Find Generated Code and Results**:
     * All candidate code files and corresponding JSON evaluation results are stored in the GCS bucket under the 'archive' folder, organized by individual program candidate. You can also view these from the Colab notebook by checking the `data/` directory.
+
+### Running on Slurm (Alternative to Cloud Batch)
+
+If you deployed [`blueprints/alphaevolve/alpha-evolve-slurm.yaml`](../../blueprints/alphaevolve/alpha-evolve-slurm.yaml) instead of `alpha-evolve-experiment.yaml`, skip the Colab Enterprise notebook submission step and launch the controller over IAP SSH on the Slurm login node (`sbatch /opt/alphaevolve/controller-slurm.sh <user_experiment_name>`). See the **[Slurm Execution Mode guide](../../blueprints/alphaevolve/README.md#slurm-execution-mode-alternative-to-cloud-batch)** for full deployment, machine-type/GPU/Spot support, MPI sizing, monitoring, and teardown instructions.
 
 ### Security Sandbox & Data Staging
 

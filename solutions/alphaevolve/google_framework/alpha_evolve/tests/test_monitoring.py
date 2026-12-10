@@ -16,13 +16,17 @@
 
 import io
 import json
+import os
 import unittest
 from unittest.mock import MagicMock, patch
+
 from alpha_evolve.monitoring import (
     AlphaEvolveMonitor,
     is_metric_higher_better,
     resolve_primary_metric,
 )
+import google.auth
+from google.auth import impersonated_credentials
 
 
 @patch("alpha_evolve.monitoring.load_config_from_bucket", return_value={})
@@ -1288,6 +1292,138 @@ class TestAlphaEvolveMonitor(unittest.TestCase):
             cached_res = monitor.explain_evolution("p2", "p1", experiment_name=exp1)
             self.assertTrue(cached_res["cached"])
             self.assertEqual(mock_urlopen.call_count, 1)
+
+    def test_get_vertex_ai_token_raises_without_project_id(
+        self, mock_load_config
+    ):
+        del mock_load_config
+
+        class _FakeCreds:
+            valid = True
+            token = "user-tok"
+            service_account_email = None
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            google.auth, "default", return_value=(_FakeCreds(), None)
+        ):
+            for configured_pid in (None, "", "gcp-project-id"):
+                monitor = AlphaEvolveMonitor(project_id=configured_pid)
+                with self.assertRaisesRegex(
+                    RuntimeError, "GCP project ID could not be determined"
+                ):
+                    monitor._get_vertex_ai_token()  # pylint: disable=protected-access
+
+    def test_get_vertex_ai_token_uses_service_account_directly(
+        self, mock_load_config
+    ):
+        del mock_load_config
+
+        class _FakeSaCreds:
+            valid = True
+            token = "sa-tok"
+            service_account_email = (
+                "alpha-evolve-infra-ctrl-sa@adc-proj.iam.gserviceaccount.com"
+            )
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            google.auth, "default", return_value=(_FakeSaCreds(), "adc-proj")
+        ), patch.object(
+            impersonated_credentials, "Credentials"
+        ) as mock_impersonated:
+            monitor = AlphaEvolveMonitor(project_id=None)
+            token, project = (
+                monitor._get_vertex_ai_token()  # pylint: disable=protected-access
+            )
+
+        self.assertEqual(token, "sa-tok")
+        self.assertEqual(project, "adc-proj")
+        mock_impersonated.assert_not_called()
+
+    def test_get_vertex_ai_token_impersonates_controller_sa_precedence(
+        self, mock_load_config
+    ):
+        class _FakeUserCreds:
+            valid = True
+            token = "user-tok"
+
+        class _FakeImpersonatedCreds:
+            def __init__(self, target_principal):
+                self.target_principal = target_principal
+                self.token = f"imp-tok:{target_principal}"
+
+            def refresh(self, request):
+                del request
+
+        def _make_impersonated(**kwargs):
+            return _FakeImpersonatedCreds(kwargs["target_principal"])
+
+        # 1. Default falls back to alpha-evolve-infra-ctrl-sa@<project>
+        mock_load_config.return_value = {}
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            google.auth, "default", return_value=(_FakeUserCreds(), None)
+        ), patch.object(
+            impersonated_credentials,
+            "Credentials",
+            side_effect=_make_impersonated,
+        ):
+            monitor = AlphaEvolveMonitor(project_id="my-proj")
+            token, project = (
+                monitor._get_vertex_ai_token()  # pylint: disable=protected-access
+            )
+        expected_default = (
+            "imp-tok:alpha-evolve-infra-ctrl-sa@my-proj"
+            ".iam.gserviceaccount.com"
+        )
+        self.assertEqual(token, expected_default)
+        self.assertEqual(project, "my-proj")
+
+        # 2. Bucket variables-infra.env SA email overrides default
+        mock_load_config.return_value = {
+            "_CONTROLLER_SERVICE_ACCOUNT_EMAIL": (
+                "custom-infra-ctrl-sa@my-proj.iam.gserviceaccount.com"
+            ),
+        }
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            google.auth, "default", return_value=(_FakeUserCreds(), None)
+        ), patch.object(
+            impersonated_credentials,
+            "Credentials",
+            side_effect=_make_impersonated,
+        ):
+            monitor = AlphaEvolveMonitor(
+                bucket_name="my-bucket", project_id="my-proj"
+            )
+            token, _ = (
+                monitor._get_vertex_ai_token()  # pylint: disable=protected-access
+            )
+        expected_bucket_sa = (
+            "imp-tok:custom-infra-ctrl-sa@my-proj.iam.gserviceaccount.com"
+        )
+        self.assertEqual(token, expected_bucket_sa)
+
+        # 3. _CONTROLLER_SA env var takes highest precedence
+        with patch.dict(
+            os.environ,
+            {
+                "_CONTROLLER_SA": "override-sa@my-proj.iam.gserviceaccount.com",
+                "_CONTROLLER_SERVICE_ACCOUNT_EMAIL": (
+                    "env-sa@my-proj.iam.gserviceaccount.com"
+                ),
+            },
+            clear=True,
+        ), patch.object(
+            google.auth, "default", return_value=(_FakeUserCreds(), None)
+        ), patch.object(
+            impersonated_credentials,
+            "Credentials",
+            side_effect=_make_impersonated,
+        ):
+            token, _ = (
+                monitor._get_vertex_ai_token()  # pylint: disable=protected-access
+            )
+        self.assertEqual(
+            token, "imp-tok:override-sa@my-proj.iam.gserviceaccount.com"
+        )
 
 
 if __name__ == "__main__":

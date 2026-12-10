@@ -23,3 +23,28 @@ variable "user_experiment_name" {
   description = "The user experiment name."
   type        = string
 }
+
+variable "evaluation_mode" {
+  description = "Evaluation execution mode ('batch' or 'slurm')."
+  type        = string
+  default     = "batch"
+  nullable    = false
+  validation {
+    condition     = contains(["batch", "slurm"], var.evaluation_mode)
+    error_message = "Invalid evaluation_mode '${var.evaluation_mode}'. Supported modes are: 'batch', 'slurm'."
+  }
+}
+
+variable "slurm_cluster_name" {
+  description = "Optional Slurm cluster name used to render login-node SSH instructions in 'slurm' mode."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "zone" {
+  description = "Optional GCP zone used to render login-node SSH instructions in 'slurm' mode."
+  type        = string
+  default     = ""
+  nullable    = false
+}

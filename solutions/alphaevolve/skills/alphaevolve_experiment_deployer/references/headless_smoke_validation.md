@@ -1,5 +1,151 @@
 # Headless Post-Deployment Smoke Validation & Artifact Reset Commands
 
+## Shared Helper: Fetch, Parse, and Validate Environment Files
+
+Define these helper functions once per shell session before running Steps
+4.1–4.5. They unconditionally download fresh `variables-infra.env` and
+`variables.env` objects from GCS, parse allowlisted `KEY=VALUE` pairs with
+strict format checks (never calling `source` on bucket objects, matching
+`controller-slurm.sh`), and assert that `_CLOUD_BUCKET_NAME`,
+`_USER_EXPERIMENT_NAME`, and `_PROJECT_ID` (when `PROJECT_ID` is set) match
+your confirmed inputs:
+
+```bash
+load_ae_env_file() {
+  local key val parser_pid i
+  local -a keys=() vals=()
+  exec 3< <(python3 - "$@" <<'PYEOF'
+import os, re, stat, sys
+ALLOWED = frozenset({
+    "_PROJECT_ID", "_REGION", "_CLOUD_BUCKET_NAME", "_DEPLOYMENT_NAME",
+    "_PUBSUB_TOPIC", "_PUBSUB_SUBSCRIPTION", "_REPO_NAME", "_MOUNT_PATH",
+    "_CONTROLLER_SERVICE_ACCOUNT_EMAIL", "_EVALUATOR_SERVICE_ACCOUNT_EMAIL",
+    "_LOCATION", "_BASE_URL", "_COLLECTION", "_ENGINE", "_ASSISTANT",
+    "_EVALUATION_MODE", "_USER_EXPERIMENT_NAME", "_PROGRAMS_DIR",
+    "_CONCURRENCY", "_NUM_SAMPLERS", "_POLL_INTERVAL", "_MODEL",
+    "_MAX_PROGRAMS_GENERATED", "_MAX_PROGRAMS_EVALUATED",
+    "_MAX_DURATION", "_IDLE_TIMEOUT", "_MAX_DURATION_SECONDS",
+    "_DELETE_SUCCEEDED_JOBS", "_EVALUATION_MACHINE_TYPE",
+    "_EVALUATION_PROVISIONING_MODEL", "_BOOT_DISK_IMAGE",
+    "_CONTROLLER_IMAGE_URI", "_EVALUATOR_IMAGE_URI",
+    "_ACCELERATOR_COUNT", "_ACCELERATOR_TYPE",
+})
+SAFE_TOKEN = re.compile(r"^(?:|[a-zA-Z0-9_/][a-zA-Z0-9._:/@-]*)$")
+RULES = {
+    "_PROJECT_ID": re.compile(r"^[a-z0-9][a-z0-9.:-]{4,62}[a-z0-9]$"),
+    "_REGION": re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$"),
+    "_CLOUD_BUCKET_NAME": re.compile(r"^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$"),
+    "_DEPLOYMENT_NAME": re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$"),
+    "_USER_EXPERIMENT_NAME": re.compile(r"^[a-z0-9][a-z0-9-]{0,24}$"),
+    "_MOUNT_PATH": re.compile(r"^/[a-zA-Z0-9._/-]+$"),
+    "_PROGRAMS_DIR": re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._-]*$"),
+    "_EVALUATION_MODE": re.compile(r"^(|batch|slurm)$"),
+    "_MODEL": re.compile(
+        r"^(?:|[a-zA-Z0-9][a-zA-Z0-9._-]*"
+        r"(?: *: *(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))?"
+        r"(?: *[,;+/] *[a-zA-Z0-9][a-zA-Z0-9._-]*"
+        r"(?: *: *(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+))?)*)$"
+    ),
+    "_CONTROLLER_SERVICE_ACCOUNT_EMAIL": re.compile(
+        r"^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9.-]+$"
+    ),
+    "_EVALUATOR_SERVICE_ACCOUNT_EMAIL": re.compile(
+        r"^[a-zA-Z0-9][a-zA-Z0-9._-]*@[a-zA-Z0-9.-]+$"
+    ),
+}
+if len(sys.argv) < 2:
+  raise ValueError("Missing env file path")
+parsed = {}
+for path in sys.argv[1:]:
+  fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+  try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+      raise OSError("Not a regular file")
+    with os.fdopen(fd, "rb") as f:
+      fd = -1
+      raw = f.read(1048577)
+  finally:
+    if fd >= 0:
+      os.close(fd)
+  if len(raw) > 1048576:
+    raise OSError("Env file exceeds 1 MiB")
+  for line in raw.decode("utf-8").splitlines():
+    s = line.strip()
+    if not s or s.startswith("#") or "=" not in s:
+      continue
+    if s.startswith("export "):
+      s = s[7:].strip()
+    k, v = (p.strip() for p in s.split("=", 1))
+    if k not in ALLOWED:
+      continue
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+      v = v[1:-1]
+    rule = RULES.get(k, SAFE_TOKEN)
+    if ".." in v or not rule.fullmatch(v):
+      raise ValueError(f"Unsafe or invalid value for {k}")
+    if k == "_PROGRAMS_DIR" and v in ("source", "variables.env"):
+      raise ValueError(f"Reserved _PROGRAMS_DIR value: {v}")
+    parsed[k] = v
+for env_k, var_k in (
+    ("AE_EXPECT_BUCKET", "_CLOUD_BUCKET_NAME"),
+    ("AE_EXPECT_EXP", "_USER_EXPERIMENT_NAME"),
+    ("AE_EXPECT_PROJECT", "_PROJECT_ID"),
+):
+  exp_v = os.environ.get(env_k)
+  if exp_v and parsed.get(var_k) != exp_v:
+    raise ValueError(f"{var_k} ({parsed.get(var_k)!r}) does not match {exp_v!r}")
+for k, v in parsed.items():
+  sys.stdout.buffer.write(k.encode("ascii") + b"\x00" + v.encode("utf-8") + b"\x00")
+PYEOF
+  )
+  parser_pid=$!
+  while IFS= read -r -d '' key <&3 && IFS= read -r -d '' val <&3; do
+    keys+=("${key}")
+    vals+=("${val}")
+  done
+  exec 3<&-
+  wait "${parser_pid}" || return $?
+  for ((i = 0; i < ${#keys[@]}; i++)); do
+    declare -gx "${keys[i]}=${vals[i]}"
+  done
+}
+
+refresh_and_load_ae_env() {
+  local expected_bucket expected_exp
+  if [[ -z "${BUCKET_NAME:-}" || -z "${USER_EXPERIMENT_NAME:-}" ]]; then
+    echo "ERROR: Set BUCKET_NAME and USER_EXPERIMENT_NAME before calling refresh_and_load_ae_env." >&2
+    return 1
+  fi
+  expected_bucket="${BUCKET_NAME}"
+  expected_exp="${USER_EXPERIMENT_NAME}"
+  if [[ ! "${expected_bucket}" =~ ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ || "${expected_bucket}" == *".."* ]]; then
+    echo "ERROR: Invalid BUCKET_NAME (${expected_bucket})." >&2
+    return 1
+  fi
+  if [[ ! "${expected_exp}" =~ ^[a-z0-9][a-z0-9-]{0,24}$ ]]; then
+    echo "ERROR: Invalid USER_EXPERIMENT_NAME (${expected_exp})." >&2
+    return 1
+  fi
+  mkdir -p ae_validation
+  gcloud storage cp "gs://${expected_bucket}/config/variables-infra.env" ae_validation/variables-infra.env || return $?
+  gcloud storage cp "gs://${expected_bucket}/${expected_exp}/variables.env" ae_validation/variables-exp.env || return $?
+  unset _PROJECT_ID _REGION _CLOUD_BUCKET_NAME _DEPLOYMENT_NAME \
+    _PUBSUB_TOPIC _PUBSUB_SUBSCRIPTION _REPO_NAME _MOUNT_PATH \
+    _CONTROLLER_SERVICE_ACCOUNT_EMAIL _EVALUATOR_SERVICE_ACCOUNT_EMAIL \
+    _LOCATION _BASE_URL _COLLECTION _ENGINE _ASSISTANT _EVALUATION_MODE \
+    _USER_EXPERIMENT_NAME _PROGRAMS_DIR _CONCURRENCY _NUM_SAMPLERS \
+    _POLL_INTERVAL _MODEL _MAX_PROGRAMS_GENERATED _MAX_PROGRAMS_EVALUATED \
+    _MAX_DURATION _IDLE_TIMEOUT _MAX_DURATION_SECONDS _DELETE_SUCCEEDED_JOBS \
+    _EVALUATION_MACHINE_TYPE _EVALUATION_PROVISIONING_MODEL _BOOT_DISK_IMAGE \
+    _CONTROLLER_IMAGE_URI _EVALUATOR_IMAGE_URI _ACCELERATOR_COUNT \
+    _ACCELERATOR_TYPE
+  AE_EXPECT_BUCKET="${expected_bucket}" \
+    AE_EXPECT_EXP="${expected_exp}" \
+    AE_EXPECT_PROJECT="${PROJECT_ID:-}" \
+    load_ae_env_file ae_validation/variables-infra.env ae_validation/variables-exp.env || return $?
+}
+```
+
 ## Step 4.1: Discover Experiment & Load Merged Environment Variables (Notebook Cell 1: `load_infra_and_experiment()`)
 
 In `run_notebook.ipynb`, the first step queries Compute Engine Project Metadata
@@ -32,23 +178,32 @@ Run the following steps in bash using a local `ae_validation/` directory:
 # 1. Verify experiment registration in GCP Project Metadata (MUST succeed and return the _USER_EXPERIMENT_NAME entry)
 gcloud compute project-info describe --project="${PROJECT_ID}" --format="json(commonInstanceMetadata.items)" | grep "_USER_EXPERIMENT_NAME"
 
-# 2. Download both environment keystores from GCS into ./ae_validation
-mkdir -p ae_validation
-gcloud storage cp "gs://${BUCKET_NAME}/config/variables-infra.env" ae_validation/variables-infra.env
-gcloud storage cp "gs://${BUCKET_NAME}/${USER_EXPERIMENT_NAME}/variables.env" ae_validation/variables-exp.env
+# 2. Fetch fresh GCS .env files, parse via allowlist, and validate values
+#    (define load_ae_env_file and refresh_and_load_ae_env from Shared Helper above first)
+declare -F refresh_and_load_ae_env >/dev/null || {
+  echo "ERROR: Define load_ae_env_file and refresh_and_load_ae_env from the Shared Helper section first." >&2
+  return 1 2>/dev/null || exit 1
+}
+refresh_and_load_ae_env || { return 1 2>/dev/null || exit 1; }
 
-# 3. Export merged variables into the current shell session
-set -a
-source ae_validation/variables-infra.env
-source ae_validation/variables-exp.env
-set +a
-
-# 4. Verify critical variables and staged source files
-echo "Project: ${_PROJECT_ID} | Bucket: ${_CLOUD_BUCKET_NAME} | Experiment: ${_USER_EXPERIMENT_NAME}"
+# 3. Verify evaluation mode, critical variables, and staged source files
+echo "Mode: ${_EVALUATION_MODE:-batch} | Project: ${_PROJECT_ID} | Bucket: ${_CLOUD_BUCKET_NAME} | Experiment: ${_USER_EXPERIMENT_NAME}"
+if [[ "${_EVALUATION_MODE:-batch}" == "slurm" ]]; then
+  echo "Slurm experiment detected; stop here and use alphaevolve-slurm-deployer (do not submit Cloud Batch validation/controller jobs)."
+  return 0 2>/dev/null || exit 0
+fi
 echo "Controller Image: ${_CONTROLLER_IMAGE_URI}"
 echo "Evaluator Image:  ${_EVALUATOR_IMAGE_URI}"
 gcloud storage ls "gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}/source/"
 ```
+
+Because both Cloud Batch and Slurm deployments register
+`<user_experiment_name>_USER_EXPERIMENT_NAME` in Compute Engine Project
+Metadata, always check `_EVALUATION_MODE` from `variables-exp.env` before
+continuing to Step 4.2. If `_EVALUATION_MODE` is `"slurm"`, stop immediately —
+do **not** submit `validation-batch.yaml` or `controller-batch.yaml` to Cloud
+Batch — and direct the user to `alphaevolve-slurm-deployer` (or
+`blueprints/alphaevolve/README.md`).
 
 Verify that `experiment.yaml`, the seed files, and `evaluator.py` are present
 under `gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}/source/`.
@@ -60,29 +215,35 @@ In `run_notebook.ipynb`, the optional validation cell downloads
 `${_VAR}` placeholders, submits a Cloud Batch job, waits for `SUCCEEDED`, and
 parses the `=== Validation Summary ===` table from Cloud Logging.
 
-Run this check (re-sourcing `ae_validation/variables-infra.env` and
-`ae_validation/variables-exp.env` so variables are present in the subshell) and
-explain to the user that it verifies OCI container manifest access
-(`Controller Image` and `Evaluator Image`), `GCS` read/write permissions,
-`Pub/Sub` subscription access, and `AlphaEvolve API` allowlisting on a real
-Cloud Batch VM:
+Run this check (calling `refresh_and_load_ae_env` from the Shared Helper
+section above to fetch fresh `.env` files, validate values, and halt on Slurm
+experiments) and explain to the user that it verifies OCI container manifest
+access (`Controller Image` and `Evaluator Image`), `GCS` read/write
+permissions, `Pub/Sub` subscription access, and `AlphaEvolve API` allowlisting
+on a real Cloud Batch VM:
 
 ```bash
-set -a
-source ae_validation/variables-infra.env
-source ae_validation/variables-exp.env
-set +a
+# 0. Fetch fresh GCS .env files, parse/validate, and block Slurm experiments
+#    (define load_ae_env_file and refresh_and_load_ae_env from Shared Helper above first)
+declare -F refresh_and_load_ae_env >/dev/null || {
+  echo "ERROR: Define load_ae_env_file and refresh_and_load_ae_env from the Shared Helper section first." >&2
+  return 1 2>/dev/null || exit 1
+}
+refresh_and_load_ae_env || { return 1 2>/dev/null || exit 1; }
+if [[ "${_EVALUATION_MODE:-batch}" == "slurm" ]]; then
+  echo "Slurm experiment detected; stop here and use alphaevolve-slurm-deployer (do not submit Cloud Batch validation/controller jobs)."
+  return 0 2>/dev/null || exit 0
+fi
 
 # 1. Download validation-batch.yaml template from GCS
-mkdir -p ae_validation
-gcloud storage cp "gs://${_CLOUD_BUCKET_NAME}/config/validation-batch.yaml" ae_validation/validation-batch.yaml
+gcloud storage cp "gs://${_CLOUD_BUCKET_NAME}/config/validation-batch.yaml" ae_validation/validation-batch.yaml || { return 1 2>/dev/null || exit 1; }
 
 # 2. Resolve environment variables safely using Python
 python3 - << 'EOF'
 import os, re
 with open("ae_validation/validation-batch.yaml", "r") as f:
     content = f.read()
-resolved = re.sub(r"\$\{([A-Za-z0-9_]+)\}", lambda m: os.environ.get(m.group(1), m.group(0)), content)
+resolved = re.sub(r"\$\{(_[A-Z0-9_]+)\}", lambda m: os.environ.get(m.group(1), m.group(0)), content)
 with open("ae_validation/validation-batch-resolved.yaml", "w") as f:
     f.write(resolved)
 EOF
@@ -148,14 +309,20 @@ mutated candidates from Gemini, spawns Cloud Batch worker VMs, runs
 candidate archives without waiting for a full production run.
 
 ```bash
-set -a
-source ae_validation/variables-infra.env
-source ae_validation/variables-exp.env
-set +a
+# 0. Fetch fresh GCS .env files, parse/validate, and block Slurm experiments
+#    (define load_ae_env_file and refresh_and_load_ae_env from Shared Helper above first)
+declare -F refresh_and_load_ae_env >/dev/null || {
+  echo "ERROR: Define load_ae_env_file and refresh_and_load_ae_env from the Shared Helper section first." >&2
+  return 1 2>/dev/null || exit 1
+}
+refresh_and_load_ae_env || { return 1 2>/dev/null || exit 1; }
+if [[ "${_EVALUATION_MODE:-batch}" == "slurm" ]]; then
+  echo "Slurm experiment detected; stop here and use alphaevolve-slurm-deployer (do not submit Cloud Batch validation/controller jobs)."
+  return 0 2>/dev/null || exit 0
+fi
 
 # 1. Download controller-batch.yaml template from GCS
-mkdir -p ae_validation
-gcloud storage cp "gs://${_CLOUD_BUCKET_NAME}/config/controller-batch.yaml" ae_validation/controller-batch.yaml
+gcloud storage cp "gs://${_CLOUD_BUCKET_NAME}/config/controller-batch.yaml" ae_validation/controller-batch.yaml || { return 1 2>/dev/null || exit 1; }
 
 # 2. Override _MAX_PROGRAMS_EVALUATED for a fast smoke-test run (e.g., 2 or 4 candidates)
 export _MAX_PROGRAMS_EVALUATED=2
@@ -167,7 +334,7 @@ python3 - << 'EOF'
 import os, re
 with open("ae_validation/controller-batch.yaml", "r") as f:
     content = f.read()
-resolved = re.sub(r"\$\{([A-Za-z0-9_]+)\}", lambda m: os.environ.get(m.group(1), ""), content)
+resolved = re.sub(r"\$\{(_[A-Z0-9_]+)\}", lambda m: os.environ.get(m.group(1), ""), content)
 with open("ae_validation/controller-batch-resolved.yaml", "w") as f:
     f.write(resolved)
 EOF
@@ -280,18 +447,32 @@ preserving** the deployed experiment configuration (`source/` and
 1.  **List the artifacts to be removed** and confirm with the user:
     -   `current_experiment.json` (active AlphaEvolve session checkpoint)
     -   `results.csv` (smoke-test score table)
-    -   `archive/` and `program_candidates/` (generated candidate programs and
-        `program_candidate_result.json` files)
+    -   `archive/` and `${_PROGRAMS_DIR:-program_candidates}/` (generated
+        candidate programs and `program_candidate_result.json` files)
     -   `logs/` (smoke-test controller and evaluator execution logs)
     -   `results/` and any custom output plots/files generated by `evaluator.py`
-2.  **Execute the cleanup commands**:
+2.  **Execute the cleanup commands** (calling `refresh_and_load_ae_env` from
+    the Shared Helper section above to download fresh `.env` files, validate
+    values without calling `source`, and halt on Slurm experiments):
 
 ```bash
-set -a
-source ae_validation/variables-infra.env
-source ae_validation/variables-exp.env
-set +a
+# 0. Fetch fresh GCS .env files, parse/validate, and block Slurm experiments
+#    (define load_ae_env_file and refresh_and_load_ae_env from Shared Helper above first)
+declare -F refresh_and_load_ae_env >/dev/null || {
+  echo "ERROR: Define load_ae_env_file and refresh_and_load_ae_env from the Shared Helper section first." >&2
+  return 1 2>/dev/null || exit 1
+}
+refresh_and_load_ae_env || { return 1 2>/dev/null || exit 1; }
+if [[ "${_EVALUATION_MODE:-batch}" == "slurm" ]]; then
+  echo "Slurm experiment detected; stop here and use alphaevolve-slurm-deployer (also cleans .ae_slurm_meta/)."
+  return 0 2>/dev/null || exit 0
+fi
 
+PROGRAMS_DIR="${_PROGRAMS_DIR:-program_candidates}"
+if [[ ! "${PROGRAMS_DIR}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9._-]*$ || "${PROGRAMS_DIR}" == *".."* || "${PROGRAMS_DIR}" == "source" || "${PROGRAMS_DIR}" == "variables.env" ]]; then
+  echo "ERROR: Unsafe _PROGRAMS_DIR value: ${PROGRAMS_DIR}" >&2
+  return 1 2>/dev/null || exit 1
+fi
 EXP_GCS_URI="gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}"
 
 # Remove session state, results.csv, candidate archives, logs, and output plots/files
@@ -299,7 +480,7 @@ for target in \
   "${EXP_GCS_URI}/current_experiment.json" \
   "${EXP_GCS_URI}/results.csv" \
   "${EXP_GCS_URI}/archive" \
-  "${EXP_GCS_URI}/program_candidates" \
+  "${EXP_GCS_URI}/${PROGRAMS_DIR}" \
   "${EXP_GCS_URI}/logs" \
   "${EXP_GCS_URI}/results"; do
   if gcloud storage ls "${target}" >/dev/null 2>&1; then

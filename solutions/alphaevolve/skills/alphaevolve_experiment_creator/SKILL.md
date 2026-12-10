@@ -3,14 +3,17 @@ name: alphaevolve-experiment-creator
 description: >-
   Designs, scaffolds, containerizes, and locally validates custom AlphaEvolve
   evolutionary code optimization experiments (in any custom local directory or
-  under solutions/alphaevolve/user_examples/). Use when creating a new
-  AlphaEvolve optimization experiment from scratch, adapting existing Python,
-  C++, SPICE, MPI, CFD, or GPU code with EVOLVE-BLOCK markers, authoring
-  experiment.yaml, evaluator.py, Makefile, or evaluator.Dockerfile, selecting a
-  reference example template, or running offline Docker container dry-runs
-  before cloud deployment. Don't use for provisioning or tearing down Google
-  Cloud or Cluster Toolkit infrastructure, executing Cloud Batch smoke tests, or
-  monitoring live cloud runs (use alphaevolve-experiment-deployer).
+  under solutions/alphaevolve/user_examples/) compatible with both Cloud Batch
+  and Slurm/Apptainer backends. Use when creating a new AlphaEvolve optimization
+  experiment from scratch, adapting existing Python, C++, SPICE, MPI, CFD, or
+  GPU code with EVOLVE-BLOCK markers, authoring experiment.yaml, evaluator.py,
+  Makefile, or evaluator.Dockerfile, configuring Cloud Batch eval-batch.yaml or
+  Slurm SPMD MPI evaluators, selecting a reference example template, or running
+  offline Docker container dry-runs before cloud deployment. Don't use for
+  provisioning or tearing down Google Cloud or Cluster Toolkit infrastructure,
+  executing Cloud Batch or Slurm smoke tests, or monitoring live cloud runs (use
+  alphaevolve-experiment-deployer for Cloud Batch or alphaevolve-slurm-deployer
+  for Slurm).
 ---
 
 # AlphaEvolve Experiment Creator
@@ -18,10 +21,12 @@ description: >-
 Guide users through designing, scaffolding, containerizing, and offline-testing
 custom evolutionary optimization experiments for
 [Google Cloud HPC Solutions AlphaEvolve][hpc-alphaevolve]
-(`solutions/alphaevolve/`). Once the experiment codebase passes offline
-container verification, delegate cloud infrastructure deployment, Cloud Batch
-smoke validation, monitoring, and teardown to the companion
-`alphaevolve-experiment-deployer` skill.
+(`solutions/alphaevolve/`) that run cleanly on both Cloud Batch and Slurm
+(Apptainer). Once the experiment codebase passes offline container verification,
+delegate cloud infrastructure deployment, smoke validation, monitoring, and
+teardown to `alphaevolve-experiment-deployer` (Cloud Batch) or
+`blueprints/alphaevolve/alpha-evolve-slurm.yaml` / `alphaevolve-slurm-deployer`
+(Slurm).
 
 [hpc-alphaevolve]: https://github.com/GoogleCloudPlatform/hpc-solutions/tree/main/solutions/alphaevolve
 [create-exp]: https://github.com/GoogleCloudPlatform/hpc-solutions/blob/main/solutions/alphaevolve/CREATE_EXPERIMENT.md
@@ -29,9 +34,9 @@ smoke validation, monitoring, and teardown to the companion
 ## Architecture & Protected Directories Guardrail
 
 AlphaEvolve evolves target code blocks by looping candidate generation through
-containerized Cloud Batch worker evaluations (`Seed Program` -> `AlphaEvolve
-API` -> `LLM Candidate Mutation` -> `Controller Container` -> `Evaluator
-Container (Cloud Batch)` -> `Compile & Score` -> `Scores & Diagnostic
+containerized evaluator worker runs (`Seed Program` -> `AlphaEvolve API` -> `LLM
+Candidate Mutation` -> `Controller Container` -> `Evaluator Container (Cloud
+Batch or Slurm/Apptainer)` -> `Compile & Score` -> `Scores & Diagnostic
 Insights`):
 
 -   **Custom Experiment Directory (Any Local Path or `user_examples/<name>/`)**:
@@ -48,8 +53,12 @@ Insights`):
     `solutions/alphaevolve/infrastructure/` when creating or adapting an
     experiment. Container customization belongs in per-experiment
     `evaluator.Dockerfile`, `Makefile`, `setup.sh`, and `requirements.txt`
-    files, and custom Cloud Batch worker topologies belong in a per-experiment
-    `eval-batch.yaml` override inside the experiment folder.
+    files. Custom Cloud Batch worker topologies belong in a per-experiment
+    `eval-batch.yaml` override inside the experiment folder. On Slurm,
+    per-experiment `eval-slurm.sh` overrides inside the experiment folder are
+    **intentionally ignored** (`SlurmClient._resolve_template()` loads only the
+    packaged `/app/eval-slurm.sh` inside the controller image for security
+    isolation), so never generate `<exp_dir>/eval-slurm.sh`.
 
 ## Workflow Overview
 
@@ -97,9 +106,22 @@ patterns:
     `adaptive_sort_cpp` or `circle_packing_cloud_batch` with the pure Python
     evaluator pattern from `signal_processing` (no `Makefile` required).
 -   **Multi-Node Distributed HPC / MPI**:
-    `user_examples/nbody_molecular_dynamics` (custom per-experiment
-    `eval-batch.yaml` with `taskCount > 1`, SSH daemon setup, and Cloud Batch
-    `barrier` synchronization).
+    -   *Cloud Batch*: `user_examples/nbody_molecular_dynamics` (custom
+        per-experiment `eval-batch.yaml` with `taskCount > 1`, SSH daemon setup,
+        and Cloud Batch `barrier` synchronization before `mpirun`).
+    -   *Slurm (`srun --mpi=pmix` SPMD)*: `eval-slurm.sh` launches
+        `python -m alpha_evolve.runner --mode evaluator` on every rank inside
+        Apptainer with no `openssh-server` required, and `evaluator.py` should
+        invoke the compiled MPI binary directly with no nested `mpirun` and
+        guard custom writes with `is_primary_mpi_rank()`. (For an existing
+        example whose evaluator runs its binary directly when
+        `SHARED_MPI_OUTPUT` is absent, see `user_examples/fsi_var_monte_carlo`
+        — note that it still retains Cloud Batch `openssh-server` /
+        `eval-batch.yaml` defaults, `/var/tmp/var_mc_sim` and
+        `/app/experiment/simulation_output.txt` paths, and unguarded per-rank
+        candidate JSON writes, so omit `openssh-server`, use relative or
+        `Path(__file__).resolve().parent` paths, and add `is_primary_mpi_rank()`
+        guards for new Slurm-first experiments.)
 -   **External EDA/Physics Solvers & Post-Processing Plots**:
     `user_examples/netlist_simulation` (external `ngspice` simulator installed
     via `setup.sh`) or `user_examples/airfoil_optimization` (aerodynamic solver
@@ -216,8 +238,10 @@ and `method` function name).
 
 ### Step 3.2: Implement `evaluator.py`
 
-`evaluator.py` is the Python interface invoked inside the Evaluator Container
-(working directory `/app/experiment`) to benchmark each candidate:
+`evaluator.py` is the Python interface invoked inside the Evaluator Container to
+benchmark each candidate (the runner switches `cwd` to `/app/experiment` on
+writable containers, or to an isolated writable copy under `/tmp/ae_eval_ws_*`
+when running inside a read-only Apptainer `.sif` on Slurm):
 
 1.  **Enforce Strict Execution Timeouts**: Candidate programs generated by LLMs
     frequently introduce infinite loops, deadlocks, or pathological $O(N^3)$
@@ -246,6 +270,29 @@ and `method` function name).
     `postprocess(top_programs)` in `evaluator.py` if the user wants automatic
     end-of-run domain plots, comparison tables, or summary artifacts uploaded to
     GCS when the controller finishes.
+6.  **Slurm/Apptainer & Multi-Rank Portability**:
+    -   *Avoid hardcoded `/app/experiment` runtime paths*: Use relative paths or
+        `Path(__file__).resolve().parent` in `evaluator.py` so execution works
+        when `alpha_evolve.runner` isolates a read-only Apptainer `.sif` into
+        `/tmp/ae_eval_ws_*`.
+    -   *Respect split RO/RW mounts and `--contain --no-home`*: On Slurm,
+        evaluator containers hide host `$HOME` (`--no-home --pwd /tmp`), mount
+        `source/` and `data/` read-only, grant write access only to
+        `_CANDIDATE_DIR`, `<mount>/<exp>/logs/`, `/tmp` (per-rank scratch), and
+        the isolated workspace copy, and do **not** mount `<mount>/<exp>/results/`
+        (reserve `<exp>/results/` writes for controller-side
+        `postprocess(top_programs)`).
+    -   *MPI SPMD direct launch & rank-0 writes*: On multi-task Slurm runs
+        (`slurm_nodes * slurm_ntasks_per_node > 1`), `eval-slurm.sh` launches
+        `alpha_evolve.runner --mode evaluator` on every rank under
+        `srun --mpi=pmix`. Launch the compiled MPI binary directly instead of a
+        nested `mpirun` when `SLURM_NTASKS > 1`, and guard any custom file or
+        GCS writes with `is_primary_mpi_rank()` from
+        `alpha_evolve.cloud_evaluator` (the framework already restricts
+        `program_candidate_result.json` and `logs/evaluator_<candidate_id>.log`
+        to rank 0 to prevent GCSFuse `ESTALE` errors; see the
+        `user_examples/fsi_var_monte_carlo` caveats in Step 1.1 before reusing
+        patterns from that example).
 
 ## Phase 4: Worker Containerization & Build Customization
 
@@ -255,8 +302,9 @@ for **Step 4.1**, **Step 4.2**, and **Step 4.3**.
 
 ### Step 4.1: Author `evaluator.Dockerfile`
 
-Every Cloud Batch experiment requires `evaluator.Dockerfile` inside the
-experiment directory (`<exp_dir>/evaluator.Dockerfile`):
+Every AlphaEvolve experiment (both Cloud Batch and Slurm/Apptainer) requires
+`evaluator.Dockerfile` inside the experiment directory
+(`<exp_dir>/evaluator.Dockerfile`):
 
 -   **Inherit from `ARG BASE_IMAGE` (Supports Custom Base Images)**: Always
     start `evaluator.Dockerfile` with `ARG BASE_IMAGE=python:3.12-slim-bookworm`
@@ -300,14 +348,17 @@ experiment directory (`<exp_dir>/evaluator.Dockerfile`):
     Python)**: Omit `Makefile` — Python GPU kernels are JIT-compiled or loaded
     dynamically at runtime without `make`.
 -   **Ahead-of-Time Compiled Languages (C++, CUDA C++ `.cu`, Fortran)**: Create
-    `Makefile` with an `all` target (e.g., `all: libkernel.so`). At worker
-    startup, the runner copies the mutated candidate files into
-    `/app/experiment/` and executes `make -C /app/experiment all` before calling
+    `Makefile` with an `all` target (e.g., `all: libkernel.so`) using relative
+    paths (never hardcoded `/app/experiment/...`). At worker startup, the runner
+    copies the mutated candidate files into the active writable experiment
+    directory (`/app/experiment/` on writable Cloud Batch containers, or the
+    isolated `/tmp/ae_eval_ws_*` copy on read-only Slurm Apptainer `.sif`
+    containers) and executes `make -C <exp_dir> all` before calling
     `evaluator.py`.
 
-### Step 4.3: Optional `eval-batch.yaml` (Custom Cloud Batch Worker Overrides)
+### Step 4.3: Optional `eval-batch.yaml` (Cloud Batch Only) vs. Slurm Runtime Configuration
 
-If an experiment needs custom Cloud Batch job settings beyond the default
+If a **Cloud Batch** experiment needs custom job settings beyond the default
 worker template (`infrastructure/batch_configs/eval-batch.yaml`), create
 `eval-batch.yaml` **inside** the experiment directory
 (`<exp_dir>/eval-batch.yaml`) rather than editing `infrastructure/`:
@@ -322,6 +373,15 @@ worker template (`infrastructure/batch_configs/eval-batch.yaml`), create
     > 1, enable `requireHostsFile: true` and `permissiveSsh: true`, and pair
     background SSH daemon runnables with Cloud Batch `barrier` synchronization
     before launching `mpirun`.
+-   **Slurm Equivalences (Do Not Add `<exp_dir>/eval-slurm.sh`)**:
+    `SlurmClient._resolve_template()` intentionally ignores any `eval-slurm.sh`
+    placed in the experiment folder and always runs the packaged
+    `/app/eval-slurm.sh`. Define static custom environment variable defaults via
+    `ENV` inside `evaluator.Dockerfile` because `eval-slurm.sh` launches
+    Apptainer with `--cleanenv` and forwards only the fixed platform variables
+    (plus `SLURM_*`, `PMIX_*`, `PMI_*`, `OMPI_COMM_WORLD_*`, and `RANK` for
+    multi-task jobs). GPU passthrough (`--nv`) is added automatically whenever
+    `_SLURM_GPUS > 0`.
 
 ## Phase 5: Pre-Deployment Checklist, Offline Dry Run & Cloud Handoff
 
@@ -344,11 +404,17 @@ Verify every item before running containers or deploying to GCP:
 3.  Benchmark harnesses and scoring functions sit strictly outside
     `EVOLVE-BLOCK` regions.
 4.  `evaluator.py` enforces execution timeouts, returns `score=None` on invalid
-    or failed candidates, populates diagnostic `insights`, and conforms to
-    `AlphaEvolveProgramEvaluation`.
+    or failed candidates, populates diagnostic `insights`, conforms to
+    `AlphaEvolveProgramEvaluation`, avoids hardcoded `/app/experiment` paths or
+    writes to read-only/unmounted Slurm paths (`source/`, `data/`, `results/`,
+    `$HOME`), and for Slurm SPMD MPI invokes the binary directly (no nested
+    `mpirun` when `SLURM_NTASKS > 1`) with `is_primary_mpi_rank()` guarding any
+    custom writes.
 5.  `evaluator.Dockerfile` inherits `FROM ${BASE_IMAGE}`, copies files to
-    `/app/experiment/`, sets `USER evaluser` (UID `1000`), preserves the base
-    `ENTRYPOINT`, and does not run `RUN make` on candidate sources.
+    `/app/experiment/`, sets static custom env defaults via `ENV` when needed on
+    Slurm (`--cleanenv`), sets `USER evaluser` (UID `1000`), preserves the base
+    `ENTRYPOINT`, and does not run `RUN make` on candidate sources. Do not place
+    an `eval-slurm.sh` override in the experiment folder (it is ignored).
 6.  Compiled workloads provide a `Makefile` with an `all` target (and pure
     Python workloads omit unnecessary `Makefile` rules).
 7.  Extra OS/Python packages are installed at build time via `setup.sh` /
@@ -378,16 +444,23 @@ troubleshooting traces) to verify both the baseline seed score and
     real GPU runtime verification to Cloud Batch headless smoke testing in
     `alphaevolve-experiment-deployer`.
 
-### Step 5.3: Handoff to `alphaevolve-experiment-deployer`
+### Step 5.3: Handoff to Deployment Skills
 
 Once the experiment directory passes offline verification and the user is ready
-to deploy to Google Cloud, load and follow the companion
-`alphaevolve-experiment-deployer` skill to inspect or deploy base
-infrastructure, stage the custom experiment via `gcluster deploy`, execute
-headless Cloud Batch smoke tests, monitor runs, or tear down resources. When the
-experiment lives in a custom local directory outside the remote Git repository
-(rather than a committed `user_examples/<exp_name>` path), pass the **full
-directory path** (`--vars is_example_dir_local=true --vars
+to deploy to Google Cloud, hand off based on the target backend:
+
+-   **Cloud Batch (default)**: Load and follow `alphaevolve-experiment-deployer`
+    to inspect or deploy base infrastructure (`alpha-evolve-infra.yaml`), stage
+    the experiment via `gcluster deploy alpha-evolve-experiment.yaml`, execute
+    headless Cloud Batch smoke tests, monitor runs, or tear down resources.
+-   **Slurm (Apptainer / native `srun --mpi=pmix`)**: Load and follow
+    `alphaevolve-slurm-deployer` (or `blueprints/alphaevolve/README.md`) to
+    deploy `blueprints/alphaevolve/alpha-evolve-slurm.yaml` on top of the shared
+    base infrastructure.
+
+When the experiment lives in a custom local directory outside the remote Git
+repository (rather than a committed `user_examples/<exp_name>` path), pass the
+**full directory path** (`--vars is_example_dir_local=true --vars
 example_dir="/absolute/path/to/<exp_name>"` with `file-system/gcs-objects`
 source staging) rather than a relative `user_examples/...` path. Do not run
 `gcluster deploy` unprompted during experiment authoring.

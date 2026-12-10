@@ -17,8 +17,9 @@ FROM ${BASE_IMAGE}
 
 WORKDIR /app
 
-# Copy default batch template for spawning evaluators
+# Copy default Cloud Batch and Slurm templates for spawning evaluators
 COPY infrastructure/batch_configs/eval-batch.yaml ./eval-batch.yaml
+COPY infrastructure/slurm_configs/eval-slurm.sh ./eval-slurm.sh
 
 RUN useradd -m -u 1000 controller
 RUN chown -R controller:controller /app

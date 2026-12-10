@@ -59,9 +59,10 @@ USER evaluser
 Omit `Makefile` for Python experiments, including Python GPU workloads (PyTorch
 CUDA, Triton, CuPy, Numba, or CUDA Python) that JIT-compile kernels at runtime.
 For ahead-of-time compiled C++, CUDA C++ (`.cu` via `nvcc`), or Fortran
-workloads, define an `all` target so the worker container compiles each mutated
-candidate dynamically via `make -C /app/experiment all` before invoking
-`evaluator.py`:
+workloads, define an `all` target using relative paths (never hardcoded
+`/app/experiment/...`) so the worker container compiles each mutated candidate
+dynamically via `make -C <exp_dir> all` before invoking `evaluator.py` (works on
+both writable `/app/experiment` and Slurm's isolated `/tmp/ae_eval_ws_*` copy):
 
 ```makefile
 CXX = g++
@@ -76,12 +77,15 @@ clean:
 	rm -f libkernel.so *.o
 ```
 
-## Step 4.3: Optional Per-Experiment `eval-batch.yaml` Overrides
+## Step 4.3: Optional Per-Experiment `eval-batch.yaml` Overrides (Cloud Batch Only)
 
-Never edit `solutions/alphaevolve/infrastructure/batch_configs/eval-batch.yaml`.
-When an experiment needs GPU drivers/flags, custom worker environment variables,
-extra container options/volumes, or multi-node MPI synchronization, create
-`<exp_dir>/eval-batch.yaml` inside the experiment directory.
+Never edit `solutions/alphaevolve/infrastructure/batch_configs/eval-batch.yaml`
+or `solutions/alphaevolve/infrastructure/slurm_configs/eval-slurm.sh`. For
+**Cloud Batch**, create `<exp_dir>/eval-batch.yaml` when an experiment needs GPU
+drivers/flags, custom worker environment variables, extra container
+options/volumes, or multi-node MPI synchronization. For **Slurm**, do **not**
+add `<exp_dir>/eval-slurm.sh` — follow the Slurm equivalences in Step 4.3 (and
+the `user_examples/fsi_var_monte_carlo` caveats in Step 1.1) of `SKILL.md`.
 
 ### Pattern A: GPU Drivers, Container Options & Custom Env Vars
 
