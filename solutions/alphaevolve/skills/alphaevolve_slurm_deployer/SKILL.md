@@ -266,15 +266,17 @@ tables and `gcluster deploy` examples in
         rejects `hyperdisk-balanced`; `c3-*`, `c4-*`, `c4a-*`, `h3-*`, `a3-*`,
         `a4-*` use `hyperdisk-balanced`, with the documented `pd-balanced` /
         `pd-ssd` alternatives in the reference table).
-    -   **GPU VMs**: `slurm-2605` GPU base images are Ubuntu
+    -   **GPU VMs**: Set `eval_instance_image` to the matching `slurm-2605`
+        Ubuntu GPU base image
         (`aci-gpu-u2404-slurm-2605-cuda-132-nvidia-595-amd64` in
-        `advanced-compute-images`), and `install_apptainer.sh` only
-        auto-installs `apptainer` via `dnf` on Rocky/RHEL (exiting fail-fast
-        otherwise). Require a custom image derived from that family with
-        `apptainer` preinstalled plus `eval_instance_image_custom: true`, set
-        `slurm_gpus > 0`, and set `eval_guest_accelerator` **only** on `n1-*`
-        VMs (keep `[]` for `g2`/`a2`/`a3`/`a4`). Flag multi-NIC / reservation
-        edits needed on `a3-megagpu-*`, `a3-ultragpu-*`, and `a4-*`.
+        `advanced-compute-images`, keeping `eval_instance_image_custom: false` —
+        `install_apptainer.sh` auto-installs and caches `apptainer` via
+        `apt-get` on Ubuntu and via `dnf` on Rocky/RHEL; require a custom image
+        with `apptainer` preinstalled plus `eval_instance_image_custom: true`
+        only for non-Rocky/non-Ubuntu distros), set `slurm_gpus > 0`, and set
+        `eval_guest_accelerator` **only** on `n1-*` VMs (keep `[]` for
+        `g2`/`a2`/`a3`/`a4`). Flag multi-NIC / reservation edits needed on
+        `a3-megagpu-*`, `a3-ultragpu-*`, and `a4-*`.
     -   **ARM64 VMs (`c4a-*`, `t2a-*`)**: Require a custom `arm64` Slurm 2605
         image with `apptainer` preinstalled, `eval_instance_image_custom: true`,
         `eval_advanced_machine_features: {threads_per_core: null}` (or `{}`),

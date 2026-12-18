@@ -536,7 +536,8 @@ def test_infra_blueprint_colab_tracking_labels():
                 break
 
     assert colab_module is not None
-    assert colab_module["settings"]["labels"] == {
+    assert colab_module["settings"]["labels"] == "$(vars.colab_labels)"
+    assert bp_data["vars"]["colab_labels"] == {
         "goog-packaged-solution": "alphaevolve",
         "goog-ec-src": "alphaevolve-notebook",
         "ae_component": "notebook",

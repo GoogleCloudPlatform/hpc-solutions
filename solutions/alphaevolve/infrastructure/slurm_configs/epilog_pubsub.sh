@@ -42,7 +42,7 @@ fi
 SLURM_NUMERIC_JOB_ID="${SLURM_JOB_ID:-}"
 JOB_NAME="${SLURM_JOB_NAME:-}"
 if [[ -z "${JOB_NAME}" && "${SLURM_NUMERIC_JOB_ID}" =~ ^[0-9]+(_[0-9]+)?$ ]] && command -v scontrol >/dev/null 2>&1; then
-  JOB_NAME="$(scontrol show job "${SLURM_NUMERIC_JOB_ID}" -o 2>/dev/null | sed -n 's/.*JobName=\([^ ]*\).*/\1/p' | head -n 1 || true)"
+  JOB_NAME="$(scontrol show job "${SLURM_NUMERIC_JOB_ID}" -o 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i ~ /^JobName=/) {sub(/^JobName=/, "", $i); print $i; exit}}' || true)"
 fi
 if [[ ! "${JOB_NAME}" =~ ^[a-zA-Z0-9._-]+$ || "${JOB_NAME}" == "." || "${JOB_NAME}" == ".." ]]; then
   exit 0
@@ -116,7 +116,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
   return env
 
 
-def fetch_access_token(timeout: int = 10) -> str:
+def fetch_access_token(timeout: int = 5) -> str:
   req = urllib.request.Request(
       METADATA_TOKEN_URL,
       headers={"Metadata-Flavor": "Google"},
@@ -136,7 +136,7 @@ def publish_event(
     attributes: dict[str, str],
     payload: dict[str, str],
     max_attempts: int = 3,
-    timeout: int = 10,
+    timeout: int = 5,
 ) -> bool:
   url = (
       f"https://pubsub.googleapis.com/v1/projects/{project_id}"
@@ -273,6 +273,8 @@ def _run() -> int:
         f"Published {state} event for {job_id} (slurm_job_id={slurm_job_id})",
         syslog.LOG_INFO,
     )
+    # Best-effort cleanup; on read-only eval_meta_fs mounts this hits EROFS and
+    # controller-side cleanup handles marker removal instead.
     try:
       meta_file.unlink(missing_ok=True)
     except OSError as exc:

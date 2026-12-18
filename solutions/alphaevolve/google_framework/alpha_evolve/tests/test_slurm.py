@@ -595,7 +595,7 @@ async def test_slurm_engine_dispatch_stages_marker_and_cleans_up_on_failure():
 
 
 @pytest.mark.asyncio
-async def test_slurm_engine_watchdog_recovery_and_stop_cancels_remaining():
+async def test_slurm_engine_watchdog_recovery_and_stop_preserves_remaining():
   cfg = _make_slurm_config(slurm_rest_api_version="v0.0.43")
   mock_client = MagicMock()
   mock_client.list_active_jobs.return_value = {"702"}
@@ -640,7 +640,8 @@ async def test_slurm_engine_watchdog_recovery_and_stop_cancels_remaining():
   assert "ae-slm-exp-1-workers-p2" in engine._active_jobs
 
   await engine.stop()
-  mock_client.cancel_jobs.assert_called_once_with(["702"])
+  mock_client.cancel_jobs.assert_not_called()
+  assert not engine._active_jobs  # pylint: disable=protected-access
 
 
 def test_results_listener_serializes_concurrent_events_for_same_job():
@@ -1646,3 +1647,28 @@ def test_results_listener_duplicate_check_consistent_with_sanitized_id():
   ):
     assert batch_listener.process_job_event("jobs/worker-1", "SUCCEEDED") is True
   exp.submit_program_evaluations.assert_not_called()
+
+
+def test_slurm_engine_mark_job_done_cleans_up_untracked_resumed_marker():
+  """Cleans up GCS marker blobs for completions after controller resume."""
+  cfg = _make_slurm_config()
+  mock_client = MagicMock()
+  mock_sub = MagicMock()
+  mock_sub.subscription_path.return_value = (
+      "projects/test-proj/subscriptions/sub"
+  )
+  engine = SlurmEngine(
+      config=cfg, slurm_client=mock_client, subscriber=mock_sub
+  )
+
+  # Simulate a resumed controller with empty _active_jobs receiving a
+  # completion.
+  resumed_job_id = "ae-slm-exp-1-workers-resumed-1"
+  assert resumed_job_id not in engine._active_jobs
+  with patch("alpha_evolve.execution.delete_file_from_gcs") as mock_del_marker:
+    engine._mark_job_done(resumed_job_id)
+
+  mock_client.forget_job.assert_called_once_with(resumed_job_id)
+  mock_del_marker.assert_called_once_with(
+      "test-bucket", f"exp-1/.ae_slurm_meta/{resumed_job_id}.json"
+  )
