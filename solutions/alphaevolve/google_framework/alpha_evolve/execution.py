@@ -249,17 +249,17 @@ class SlurmEngine(ExecutionEngine):
 
   def _mark_job_done(self, job_id: str) -> None:
     with self._active_lock:
-      was_tracked = self._active_jobs.pop(job_id, None) is not None
+      self._active_jobs.pop(job_id, None)
       self._first_missing_at.pop(job_id, None)
     if hasattr(self.slurm_client, "forget_job"):
       self.slurm_client.forget_job(job_id)
-    if was_tracked:
-      # Also clean up the marker from the controller SA so read-only evaluator
-      # mounts of .ae_slurm_meta do not leave stale marker blobs behind.
-      try:
-        delete_file_from_gcs(self.config.bucket_name, self._marker_blob(job_id))
-      except Exception as e:
-        logger.debug("Best-effort marker cleanup failed for %s: %s", job_id, e)
+    # Clean up the marker from the controller SA even when job_id was not in
+    # _active_jobs (e.g., an in-flight job completing after controller resume)
+    # so read-only evaluator mounts of .ae_slurm_meta do not leak marker blobs.
+    try:
+      delete_file_from_gcs(self.config.bucket_name, self._marker_blob(job_id))
+    except Exception as e:
+      logger.debug("Best-effort marker cleanup failed for %s: %s", job_id, e)
 
   async def start(self, experiment: AlphaEvolveExperiment):
     """Starts the Pub/Sub ResultsListener and background watchdog loop."""
@@ -510,7 +510,7 @@ class SlurmEngine(ExecutionEngine):
         )
 
   async def stop(self):
-    """Stops watchdog + Pub/Sub listener and cancels remaining Slurm jobs."""
+    """Stops watchdog + Pub/Sub listener, leaving running Slurm jobs active."""
     logger.info("Stopping SlurmEngine.")
     if self._watchdog_task:
       self._watchdog_task.cancel()
@@ -523,11 +523,11 @@ class SlurmEngine(ExecutionEngine):
       self._listener_future.cancel()
       self._listener_future = None
     with self._active_lock:
-      remaining = [sid for sid, _ in self._active_jobs.values() if sid]
+      remaining = len(self._active_jobs)
       self._active_jobs.clear()
     if remaining:
       logger.info(
-          "Cancelling %d in-flight Slurm evaluator job(s) via REST API.",
-          len(remaining),
+          "Leaving %d in-flight Slurm evaluator job(s) running so completion"
+          " events are delivered via Pub/Sub on resume.",
+          remaining,
       )
-      await asyncio.to_thread(self.slurm_client.cancel_jobs, remaining)
