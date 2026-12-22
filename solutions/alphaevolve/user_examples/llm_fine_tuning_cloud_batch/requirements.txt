@@ -1576,9 +1576,9 @@ tqdm==4.68.3 \
     #   huggingface-hub
     #   peft
     #   transformers
-transformers==5.12.1 \
-    --hash=sha256:2a5e109d2021265df7098ffbb738295acaf5ad256f12cbc586db2ea4dcbb1a8a \
-    --hash=sha256:679ee731c8225347889ad4fb3b2c926a62e9da3b7d284e9d12c791da7272466b
+transformers==5.25.0 \
+    --hash=sha256:8ca7a96cc329e5a053c9e770711e73d7bd9d77240ff62049fca6d253965cda52 \
+    --hash=sha256:9120226c6bf170d69abc3029036799bb5d48e552f7127646a529a5c9309812e2
     # via
     #   -r requirements.in
     #   peft
