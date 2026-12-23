@@ -571,13 +571,17 @@ async def test_slurm_engine_dispatch_stages_marker_and_cleans_up_on_failure():
        patch("alpha_evolve.execution.write_file_to_gcs") as mock_write:
     await engine.dispatch(program)
     mock_upload.assert_called_once()
-    mock_write.assert_called_once()
-    marker_blob, marker_json = mock_write.call_args[0][1], mock_write.call_args[0][2]
-    assert marker_blob == "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p99.json"
-    marker = json.loads(marker_json)
+    assert mock_write.call_count == 2
+    first_blob, first_json = mock_write.call_args_list[0][0][1:3]
+    assert first_blob == "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p99.json"
+    marker = json.loads(first_json)
     assert marker["job_id"] == "ae-slm-exp-1-workers-p99"
     assert marker["pubsub_topic"] == "ae-infra-batch-notifications"
     assert marker["project_id"] == "test-proj"
+    second_blob, second_json = mock_write.call_args_list[1][0][1:3]
+    assert second_blob == first_blob
+    updated_marker = json.loads(second_json)
+    assert updated_marker["slurm_job_id"] == "9001"
     assert "ae-slm-exp-1-workers-p99" in engine._active_jobs
 
   # Failure path cleans up both staged prefix and marker blob.
@@ -595,7 +599,7 @@ async def test_slurm_engine_dispatch_stages_marker_and_cleans_up_on_failure():
 
 
 @pytest.mark.asyncio
-async def test_slurm_engine_watchdog_recovery_and_stop_cancels_remaining():
+async def test_slurm_engine_watchdog_recovery_and_stop_preserves_remaining():
   cfg = _make_slurm_config(slurm_rest_api_version="v0.0.43")
   mock_client = MagicMock()
   mock_client.list_active_jobs.return_value = {"702"}
@@ -640,7 +644,8 @@ async def test_slurm_engine_watchdog_recovery_and_stop_cancels_remaining():
   assert "ae-slm-exp-1-workers-p2" in engine._active_jobs
 
   await engine.stop()
-  mock_client.cancel_jobs.assert_called_once_with(["702"])
+  mock_client.cancel_jobs.assert_not_called()
+  assert not engine._active_jobs  # pylint: disable=protected-access
 
 
 def test_results_listener_serializes_concurrent_events_for_same_job():
@@ -1646,3 +1651,210 @@ def test_results_listener_duplicate_check_consistent_with_sanitized_id():
   ):
     assert batch_listener.process_job_event("jobs/worker-1", "SUCCEEDED") is True
   exp.submit_program_evaluations.assert_not_called()
+
+
+def test_slurm_engine_mark_job_done_cleans_up_untracked_resumed_marker():
+  """Cleans up GCS marker blobs for completions after controller resume."""
+  cfg = _make_slurm_config()
+  mock_client = MagicMock()
+  mock_sub = MagicMock()
+  mock_sub.subscription_path.return_value = (
+      "projects/test-proj/subscriptions/sub"
+  )
+  engine = SlurmEngine(
+      config=cfg, slurm_client=mock_client, subscriber=mock_sub
+  )
+
+  # Simulate a resumed controller with empty _active_jobs receiving a
+  # completion.
+  resumed_job_id = "ae-slm-exp-1-workers-resumed-1"
+  assert resumed_job_id not in engine._active_jobs
+  with patch("alpha_evolve.execution.delete_file_from_gcs") as mock_del_marker:
+    engine._mark_job_done(resumed_job_id)
+
+  mock_client.forget_job.assert_called_once_with(resumed_job_id)
+  mock_del_marker.assert_called_once_with(
+      "test-bucket", f"exp-1/.ae_slurm_meta/{resumed_job_id}.json"
+  )
+
+
+def test_slurm_client_list_active_jobs_by_name_and_register_job():
+  """Maps active Slurm jobs by name and registers external job IDs."""
+  cfg = _make_slurm_config(slurm_rest_api_version="v0.0.43")
+  session = MagicMock()
+  session.request.return_value = _make_response(
+      200,
+      {
+          "jobs": [
+              {
+                  "job_id": 101,
+                  "name": "ae-slm-exp-1-workers-p1",
+                  "user_name": "alice",
+                  "job_state": ["RUNNING"],
+              },
+              {
+                  "job_id": 102,
+                  "name": "ae-slm-exp-1-workers-p2",
+                  "user_name": "alice",
+                  "job_state": ["COMPLETED"],
+              },
+              {
+                  "job_id": 103,
+                  "name": "other-user-job",
+                  "user_name": "otheruser",
+                  "job_state": ["PENDING"],
+              },
+          ]
+      },
+  )
+  client = SlurmClient(config=cfg, session=session)
+  assert client.list_active_jobs_by_name() == {
+      "ae-slm-exp-1-workers-p1": "101"
+  }
+  client.register_job("ae-slm-exp-1-workers-p9", "909")
+  assert client.job_id_to_slurm_id["ae-slm-exp-1-workers-p9"] == "909"
+
+
+@pytest.mark.asyncio
+async def test_slurm_engine_start_rehydrates_markers_and_reconciles():
+  """Rehydrates in-flight GCS markers on start() and reconciles vanished."""
+  cfg = _make_slurm_config(slurm_rest_api_version="v0.0.43")
+  mock_client = MagicMock()
+  mock_client.list_active_jobs_by_name.return_value = {
+      "ae-slm-exp-1-workers-p2": "802"
+  }
+  mock_client.list_active_jobs.return_value = {"802"}
+  mock_sub = MagicMock()
+  mock_sub.subscription_path.return_value = (
+      "projects/test-proj/subscriptions/sub"
+  )
+  engine = SlurmEngine(
+      config=cfg, slurm_client=mock_client, subscriber=mock_sub
+  )
+
+  marker_blobs = [
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p1.json",
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p2.json",
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p3.json",
+      "exp-1/.ae_slurm_meta/foreign-exp-workers-p4.json",
+  ]
+  markers = {
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p1.json": {
+          "job_id": "ae-slm-exp-1-workers-p1",
+          "slurm_job_id": "801",
+      },
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p2.json": {
+          "job_id": "ae-slm-exp-1-workers-p2",
+      },
+      "exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p3.json": {
+          "job_id": "ae-slm-exp-1-workers-p3",
+      },
+  }
+  mock_exp = MagicMock()
+  mock_listener_inst = MagicMock()
+  mock_listener_inst.process_job_event.return_value = True
+
+  with (
+      patch(
+          "alpha_evolve.execution.list_files_with_prefix_gcs",
+          return_value=marker_blobs,
+      ),
+      patch(
+          "alpha_evolve.execution.read_file_from_gcs",
+          side_effect=lambda _b, name: markers.get(name),
+      ),
+      patch(
+          "alpha_evolve.execution.ResultsListener",
+          return_value=mock_listener_inst,
+      ),
+  ):
+    await engine.start(mock_exp)
+    try:
+      assert engine._active_jobs["ae-slm-exp-1-workers-p1"][0] == "801"
+      assert engine._active_jobs["ae-slm-exp-1-workers-p2"][0] == "802"
+      assert not engine._active_jobs["ae-slm-exp-1-workers-p3"][0]
+      assert "foreign-exp-workers-p4" not in engine._active_jobs
+      mock_client.register_job.assert_any_call(
+          "ae-slm-exp-1-workers-p1", "801"
+      )
+      mock_client.register_job.assert_any_call(
+          "ae-slm-exp-1-workers-p2", "802"
+      )
+
+      # Vanished rehydrated jobs (p1 with slurm_job_id, p3 without) recover
+      # after grace window; active p2 remains tracked.
+      old_ts = time.monotonic() - (SlurmEngine.WATCHDOG_GRACE_SECS + 10)
+      engine._first_missing_at["ae-slm-exp-1-workers-p1"] = old_ts
+      engine._first_missing_at["ae-slm-exp-1-workers-p3"] = old_ts
+      with (
+          patch(
+              "alpha_evolve.execution.read_raw_text_from_gcs",
+              return_value=None,
+          ),
+          patch("alpha_evolve.execution.delete_file_from_gcs") as mock_del,
+      ):
+        await engine._check_missing_jobs()
+      mock_listener_inst.process_job_event.assert_any_call(
+          "slurm/ae-slm-exp-1-workers-p1", "FAILED", "801"
+      )
+      mock_listener_inst.process_job_event.assert_any_call(
+          "slurm/ae-slm-exp-1-workers-p3", "FAILED", None
+      )
+      assert mock_del.call_count == 2
+      assert "ae-slm-exp-1-workers-p2" in engine._active_jobs
+      assert "ae-slm-exp-1-workers-p1" not in engine._active_jobs
+      assert "ae-slm-exp-1-workers-p3" not in engine._active_jobs
+    finally:
+      await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_slurm_engine_rehydration_retries_after_transient_error():
+  """Keeps unresolved markers at None on transient errors and retries later."""
+  cfg = _make_slurm_config(slurm_rest_api_version="v0.0.43")
+  mock_client = MagicMock()
+  mock_client.list_active_jobs_by_name.side_effect = [
+      RuntimeError("slurmrestd down"),
+      {"ae-slm-exp-1-workers-p1": "901"},
+  ]
+  mock_client.list_active_jobs.return_value = {"901"}
+  mock_sub = MagicMock()
+  mock_sub.subscription_path.return_value = (
+      "projects/test-proj/subscriptions/sub"
+  )
+  engine = SlurmEngine(
+      config=cfg, slurm_client=mock_client, subscriber=mock_sub
+  )
+  mock_listener_inst = MagicMock()
+
+  with (
+      patch(
+          "alpha_evolve.execution.list_files_with_prefix_gcs",
+          return_value=["exp-1/.ae_slurm_meta/ae-slm-exp-1-workers-p1.json"],
+      ),
+      patch(
+          "alpha_evolve.execution.read_file_from_gcs",
+          side_effect=[
+              RuntimeError("transient gcs"),
+              {"job_id": "ae-slm-exp-1-workers-p1"},
+          ],
+      ),
+      patch(
+          "alpha_evolve.execution.ResultsListener",
+          return_value=mock_listener_inst,
+      ),
+  ):
+    await engine.start(MagicMock())
+    try:
+      # Transient failure keeps sid=None so watchdog will not mark it FAILED.
+      assert engine._active_jobs["ae-slm-exp-1-workers-p1"][0] is None
+      assert "ae-slm-exp-1-workers-p1" in engine._unresolved_rehydrated
+
+      # Next watchdog tick resolves p1 via list_active_jobs_by_name -> "901"
+      # and keeps it active without triggering recovery.
+      await engine._check_missing_jobs()
+      assert engine._active_jobs["ae-slm-exp-1-workers-p1"][0] == "901"
+      assert "ae-slm-exp-1-workers-p1" not in engine._unresolved_rehydrated
+      mock_listener_inst.process_job_event.assert_not_called()
+    finally:
+      await engine.stop()

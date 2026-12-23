@@ -478,6 +478,18 @@ def delete_file_from_gcs(bucket_name: str, blob_name: str):
     logger.info("Skipped deletion, file not found: gs://%s/%s", bucket_name, blob_name)
 
 
+def list_files_with_prefix_gcs(bucket_name: str, prefix: str) -> List[str]:
+  """Lists non-directory blob names under a GCS prefix."""
+  clean_prefix = prefix if prefix.endswith("/") else f"{prefix}/"
+  storage_client = storage.Client()
+  bucket = storage_client.bucket(bucket_name)
+  return [
+      blob.name
+      for blob in bucket.list_blobs(prefix=clean_prefix)
+      if blob.name and not blob.name.endswith("/")
+  ]
+
+
 def delete_prefix_from_gcs(bucket_name: str, prefix: str) -> None:
   """Deletes all blobs under a GCS prefix (directory)."""
   clean_prefix = prefix if prefix.endswith("/") else f"{prefix}/"

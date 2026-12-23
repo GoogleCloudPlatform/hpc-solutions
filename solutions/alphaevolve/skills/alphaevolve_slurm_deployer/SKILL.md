@@ -21,7 +21,7 @@ description: >-
 Guide users through deploying, validating, running, monitoring, cleaning up, and
 tearing down AlphaEvolve experiments on dedicated private Cluster Toolkit Slurm
 v6 clusters (`blueprints/alphaevolve/alpha-evolve-slurm.yaml`, requiring
-`gcluster` `v1.108.0` or later) alongside shared base infrastructure
+`gcluster` `v1.109.0` or later) alongside shared base infrastructure
 (`alpha-evolve-infra.yaml`).
 
 This skill mirrors the six-phase workflow of `alphaevolve-experiment-deployer`
@@ -179,7 +179,7 @@ Verify before proceeding to Phase 2:
 
 AlphaEvolve uses a two-stage Cluster Toolkit blueprint architecture located in
 `hpc-solutions` under `blueprints/alphaevolve/` (requiring `gcluster`
-`v1.108.0` or later):
+`v1.109.0` or later):
 
 -   **Stage 1 (`alpha-evolve-infra.yaml`)**: Deployed once per GCP project to
     provision shared foundational resources (reused by both Cloud Batch and
@@ -266,15 +266,19 @@ tables and `gcluster deploy` examples in
         rejects `hyperdisk-balanced`; `c3-*`, `c4-*`, `c4a-*`, `h3-*`, `a3-*`,
         `a4-*` use `hyperdisk-balanced`, with the documented `pd-balanced` /
         `pd-ssd` alternatives in the reference table).
-    -   **GPU VMs**: `slurm-2605` GPU base images are Ubuntu
+    -   **GPU VMs**: Set `eval_instance_image` to the matching `slurm-2605`
+        Ubuntu GPU base image
         (`aci-gpu-u2404-slurm-2605-cuda-132-nvidia-595-amd64` in
-        `advanced-compute-images`), and `install_apptainer.sh` only
-        auto-installs `apptainer` via `dnf` on Rocky/RHEL (exiting fail-fast
-        otherwise). Require a custom image derived from that family with
-        `apptainer` preinstalled plus `eval_instance_image_custom: true`, set
-        `slurm_gpus > 0`, and set `eval_guest_accelerator` **only** on `n1-*`
-        VMs (keep `[]` for `g2`/`a2`/`a3`/`a4`). Flag multi-NIC / reservation
-        edits needed on `a3-megagpu-*`, `a3-ultragpu-*`, and `a4-*`.
+        `advanced-compute-images`, keeping `eval_instance_image_custom: false` —
+        `install_apptainer.sh` auto-installs and caches `apptainer` via
+        `apt-get` on Ubuntu and via `dnf` on Rocky/RHEL; require a custom image
+        with `apptainer` preinstalled plus `eval_instance_image_custom: true`
+        only for non-Rocky/non-Ubuntu distros), consider setting
+        `--vars eval_disk_size_gb=100` (or larger, since the Ubuntu CUDA base
+        image itself is 50 GB), set `slurm_gpus > 0`, and set
+        `eval_guest_accelerator` **only** on `n1-*` VMs (keep `[]` for
+        `g2`/`a2`/`a3`/`a4`). Flag multi-NIC / reservation edits needed on
+        `a3-megagpu-*`, `a3-ultragpu-*`, and `a4-*`.
     -   **ARM64 VMs (`c4a-*`, `t2a-*`)**: Require a custom `arm64` Slurm 2605
         image with `apptainer` preinstalled, `eval_instance_image_custom: true`,
         `eval_advanced_machine_features: {threads_per_core: null}` (or `{}`),
@@ -291,7 +295,7 @@ tables and `gcluster deploy` examples in
     -   **TPUs (`v5e`, `v6e`)**: Not supported by `alpha-evolve-slurm.yaml`;
         route to `alphaevolve-experiment-deployer` (Cloud Batch).
     -   **Spot VMs**: `eval_enable_spot_vm=true` submits evaluator jobs with
-        `requeue: false` (`PreemptMode: CANCEL`); preemptions report
+        `requeue: false`; preemptions report
         `PREEMPTION_ERROR` with `score: None` cleanly rather than corrupting
         scores with `0.0`, though interrupted long evaluations lose work.
     -   **Version pinning**: `slurm_instance_image` is pinned across controller,
@@ -378,13 +382,18 @@ Once the user decides whether to resume from the smoke test or start fresh:
         `/data` (do not run Cloud Batch job submission cells for Slurm
         experiments).
 3.  **Pause or stop an active run**:
-    -   **Pause (resumable)**: Cancel active jobs on
-        `${SLURM_CLUSTER_NAME}-login-001` (`scancel <job_id...>` or
-        `scancel --me` if no other jobs share the user account) and **keep**
+    -   **Pause (resumable)**: Cancel only the controller job on
+        `${SLURM_CLUSTER_NAME}-login-001` (`scancel <controller_job_id>`) and
+        **keep**
         `gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}/current_experiment.json`
-        so the next `controller-slurm.sh` submission resumes from the existing
-        experiment session.
-    -   **Stop & discard session**: Run `scancel` as above, then delete
+        so already-submitted evaluator jobs finish and deliver results via
+        Pub/Sub when the next `controller-slurm.sh` submission resumes (note:
+        evaluator nodes remain billed until in-flight jobs finish or hit
+        `max_duration_seconds` plus `eval_partition_suspend_time`, unless you
+        also cancel worker jobs explicitly).
+    -   **Stop & discard session**: Cancel both the controller and active worker
+        jobs (`scancel <controller_job_id> <worker_job_id...>` or
+        `scancel --me` if no other jobs share the user account), then delete
         `gs://${_CLOUD_BUCKET_NAME}/${_USER_EXPERIMENT_NAME}/current_experiment.json`
         only if you want the next submission to start a brand-new experiment
         session (the running controller loop does not poll
