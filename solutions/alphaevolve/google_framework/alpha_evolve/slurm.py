@@ -924,8 +924,14 @@ class SlurmClient:
         )
         return slurm_job_id
 
-    def list_active_jobs(self) -> Set[str]:
-        """Lists active Slurm job IDs via `GET /slurm/{ver}/jobs` (`squeue` equivalent)."""
+    def register_job(self, job_id: str, slurm_job_id: str) -> None:
+        """Records a known `job_id` -> numeric `slurm_job_id` mapping."""
+        if job_id and slurm_job_id:
+            with self._lock:
+                self.job_id_to_slurm_id[job_id] = str(slurm_job_id).strip()
+
+    def _fetch_active_job_entries(self) -> List[Dict[str, Any]]:
+        """Fetches active Slurm job dicts for the configured user."""
         slurm_ver, _ = self._resolve_api_versions()
         resp = self._request("GET", f"/slurm/{slurm_ver}/jobs")
         payload = self._safe_json(resp)
@@ -933,14 +939,15 @@ class SlurmClient:
         if resp.status_code >= 400 or err_msg:
             detail = err_msg or (resp.text or "").strip()
             raise RuntimeError(
-                f"Slurm REST list_active_jobs failed (HTTP {resp.status_code}): {detail}"
+                "Slurm REST list_active_jobs failed "
+                f"(HTTP {resp.status_code}): {detail}"
             )
 
         jobs = payload.get("jobs") if isinstance(payload, dict) else None
         if not isinstance(jobs, list):
-            return set()
+            return []
         expected_user = self._resolve_user_name()
-        active_ids: Set[str] = set()
+        active_entries: List[Dict[str, Any]] = []
         for job in jobs:
             if not isinstance(job, dict):
                 continue
@@ -949,10 +956,27 @@ class SlurmClient:
                 continue
             states = _extract_states(job.get("job_state"))
             if any(state in _ACTIVE_SLURM_STATES for state in states):
-                sid = job.get("job_id")
-                if sid is not None:
-                    active_ids.add(str(sid).strip())
+                active_entries.append(job)
+        return active_entries
+
+    def list_active_jobs(self) -> Set[str]:
+        """Lists active Slurm job IDs via `GET /slurm/{ver}/jobs` (`squeue` equivalent)."""
+        active_ids: Set[str] = set()
+        for job in self._fetch_active_job_entries():
+            sid = job.get("job_id")
+            if sid is not None:
+                active_ids.add(str(sid).strip())
         return active_ids
+
+    def list_active_jobs_by_name(self) -> Dict[str, str]:
+        """Lists active Slurm jobs keyed by Slurm job name (`job_id`)."""
+        by_name: Dict[str, str] = {}
+        for job in self._fetch_active_job_entries():
+            name = str(job.get("name") or "").strip()
+            sid = job.get("job_id")
+            if name and sid is not None:
+                by_name[name] = str(sid).strip()
+        return by_name
 
     def get_job_status(
         self, job_name: str, slurm_job_id: Optional[str] = None

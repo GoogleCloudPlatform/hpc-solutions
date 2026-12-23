@@ -19,7 +19,7 @@ description: >-
 
 Guide users through end-to-end cloud deployment, verification, headless smoke
 testing, artifact cleanup, full execution, and resource teardown of AlphaEvolve
-experiments on Google Cloud using the Cluster Toolkit (`gcluster` `v1.108.0+`)
+experiments on Google Cloud using the Cluster Toolkit (`gcluster` `v1.109.0+`)
 [AlphaEvolve blueprints][ae-blueprints] (`blueprints/alphaevolve/`) and
 [Google Cloud HPC Solutions][hpc-alphaevolve] (`solutions/alphaevolve/`).
 
@@ -30,7 +30,7 @@ experiments on Google Cloud using the Cluster Toolkit (`gcluster` `v1.108.0+`)
 
 AlphaEvolve splits cloud deployment blueprints and the experiment framework into
 two top-level directories inside `GoogleCloudPlatform/hpc-solutions` (plus
-Cluster Toolkit `v1.108.0+` providing the `gcluster` CLI and bundled
+Cluster Toolkit `v1.109.0+` providing the `gcluster` CLI and bundled
 `community/modules/...`). Always resolve paths relative to the appropriate
 directory rather than assuming all files share the same directory as `SKILL.md`:
 
@@ -38,7 +38,7 @@ directory rather than assuming all files share the same directory as `SKILL.md`:
 
     -   **URL**:
         `https://github.com/GoogleCloudPlatform/hpc-solutions/tree/main/blueprints/alphaevolve`
-    -   **Prerequisite**: Cluster Toolkit (`gcluster`) `v1.108.0` or later
+    -   **Prerequisite**: Cluster Toolkit (`gcluster`) `v1.109.0` or later
         installed (`gcluster --version`).
     -   **Contents**:
         -   `alpha-evolve-deployment.yaml` (global environment variables)
@@ -190,7 +190,7 @@ any required file is missing or **no** file in `seed_files` contains a valid
 
 AlphaEvolve uses a two-stage Cluster Toolkit blueprint architecture located in
 `hpc-solutions` under `blueprints/alphaevolve/` (requiring `gcluster`
-`v1.108.0` or later):
+`v1.109.0` or later):
 
 -   **Stage 1 (`alpha-evolve-infra.yaml`)**: Deployed once per GCP project to
     provision shared foundational resources (reused by both Cloud Batch and
@@ -395,7 +395,7 @@ for **Step 6.1** and **Step 6.2**.
 -   **Blueprints vs. Solution Subdirectory Separation (`hpc-solutions`)**:
     `alpha-evolve-infra.yaml`, `alpha-evolve-experiment.yaml`, and
     `alpha-evolve-deployment.yaml` live under `blueprints/alphaevolve/`
-    (requiring Cluster Toolkit `gcluster` `v1.108.0` or later), while
+    (requiring Cluster Toolkit `gcluster` `v1.109.0` or later), while
     `CREATE_EXPERIMENT.md`, `user_examples/`, `tools/`, and `skills/` live under
     `solutions/alphaevolve/`. Always `cd` into
     `<hpc-solutions-root>/blueprints/alphaevolve/` before running

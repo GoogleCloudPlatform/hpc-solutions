@@ -83,7 +83,7 @@ If the base infrastructure is not yet deployed:
 
 1.  Ask the user for `USER_EMAIL` (`runtime_user_email`, e.g.,
     `user@example.com` for the Colab Enterprise runtime), verify Cluster Toolkit
-    `v1.108.0` or later is installed (`gcluster --version`), and confirm the
+    `v1.109.0` or later is installed (`gcluster --version`), and confirm the
     path to their local `blueprints/alphaevolve` directory in `hpc-solutions`
     (since `gcluster deploy` runs from `blueprints/alphaevolve/`, separate from
     `solutions/alphaevolve/`).
@@ -112,7 +112,7 @@ gcluster deploy alpha-evolve-infra.yaml \
   --vars region="${REGION}" \
   --vars existing_bucket_name="${BUCKET_NAME}" \
   --vars runtime_user_email="${USER_EMAIL}" \
-  -w -l IGNORE --auto-approve
+  -w --auto-approve
 ```
 
 Wait for the user's explicit confirmation before running the deployment command.
@@ -181,7 +181,7 @@ gcluster deploy alpha-evolve-experiment.yaml \
   --vars max_programs_evaluated="${MAX_EVALUATED}" \
   --vars max_programs_generated="${MAX_GENERATED}" \
   --vars concurrency="${CONCURRENCY}" \
-  -w -l IGNORE --auto-approve
+  -w --auto-approve
 ```
 
 #### Example Command (Mode 2 - Custom Local Experiment)
@@ -202,7 +202,7 @@ gcluster deploy alpha-evolve-experiment.yaml \
   --vars max_programs_evaluated="${MAX_EVALUATED}" \
   --vars max_programs_generated="${MAX_GENERATED}" \
   --vars concurrency="${CONCURRENCY}" \
-  -w -l IGNORE --auto-approve
+  -w --auto-approve
 ```
 
 Wait for the user's explicit confirmation before running the deployment command.

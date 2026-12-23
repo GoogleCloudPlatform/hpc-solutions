@@ -97,7 +97,7 @@ We prepackaged a set of examples to get you started. For an overview of the prov
 
 ## Infrastructure & Deployment
 
-Infrastructure provisioning for AlphaEvolve on Google Cloud is managed using [Cluster Toolkit (`gcluster`)](https://docs.cloud.google.com/cluster-toolkit/docs/setup/configure-environment) (**v1.108.0 or later**).
+Infrastructure provisioning for AlphaEvolve on Google Cloud is managed using [Cluster Toolkit (`gcluster`)](https://docs.cloud.google.com/cluster-toolkit/docs/setup/configure-environment) (**v1.109.0 or later**).
 
 For complete step-by-step instructions on deploying the base infrastructure (APIs, GCS bucket, Pub/Sub, Artifact Registry, Vertex AI Colab Enterprise runtime) and building problem container images, please refer to the **[AlphaEvolve Blueprints README](../../blueprints/alphaevolve/README.md)**.
 ## Running Experiments

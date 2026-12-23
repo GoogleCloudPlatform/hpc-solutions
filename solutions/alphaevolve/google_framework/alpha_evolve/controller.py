@@ -284,7 +284,9 @@ class AlphaEvolveController:
         region=self.config.region,
     )
 
-    # Register graceful shutdown signal handlers so child Slurm jobs are cancelled on SIGTERM/SIGINT.
+    # Register graceful shutdown signal handlers so the controller exits
+    # cleanly on SIGTERM/SIGINT while leaving in-flight evaluator jobs active
+    # for Pub/Sub collection on resume.
     stop_event = asyncio.Event()
     registered_signals: List[signal.Signals] = []
     loop = asyncio.get_running_loop()
