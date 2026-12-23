@@ -90,6 +90,8 @@ def _confirmation_mac(
       cfg.allow_scripts,
       [list(loc) for loc in cfg.allowed_output_locations],
   ]
+  if cfg.gpu_machine_types:
+    cfg_scope.extend([cfg.max_gpu_parallelism, cfg.gpu_vm_image])
   payload = json.dumps(
       [cfg_scope, tool_name, user.lower(), clean_args, expires, nonce],
       sort_keys=True,
@@ -232,6 +234,16 @@ def submit_confirmation_summary(
       "job_service_account": cfg.job_service_account,
       "external_ip": cfg.allow_external_ip,
   }
+  gpu_shape = config.GPU_SHAPES.get(machine_type)
+  if gpu_shape is not None:
+    summary["gpu"] = {
+        "type": gpu_shape.accelerator_type,
+        "count": gpu_shape.accelerator_count,
+        "display_name": gpu_shape.display_name,
+    }
+    boot_disk = policy.get("bootDisk")
+    if isinstance(boot_disk, dict) and boot_disk.get("sizeGb"):
+      summary["boot_disk_gb"] = int(boot_disk["sizeGb"])
   runnable = spec["runnables"][0]
   if "script" in runnable:
     script_text = runnable["script"]["text"]
@@ -259,17 +271,29 @@ def submit_confirmation_summary(
     summary["container_image"] = image_uri
     summary["command"] = commands
     summary["program_sha256"] = _container_program_sha256(image_uri, commands)
-  prices = config.machine_hourly_rates(machine_type)
-  if prices is not None:
-    rate = prices[0 if spot else 1]
-    ceiling = task_count * (run_seconds / 3600.0) * rate * (1 + retries)
-    region_note = (
-        "us-central1"
-        if cfg.region == "us-central1"
-        else f"us-central1 approximation for {cfg.region}"
-    )
+  rate = config.effective_hourly_rate(machine_type, spot, region=cfg.region)
+  ceiling = config.estimate_max_cost_usd(
+      machine_type, spot, task_count, run_seconds, retries, region=cfg.region
+  )
+  if rate is not None and ceiling is not None:
+    if gpu_shape is not None:
+      mult = config.gpu_region_multiplier(cfg.region)
+      region_note = (
+          f"us-central1, as of {config.PRICES_AS_OF}"
+          if cfg.region == "us-central1"
+          else (
+              f"us-central1 x {mult:g} regional factor for {cfg.region},"
+              f" as of {config.PRICES_AS_OF}"
+          )
+      )
+    else:
+      region_note = (
+          "us-central1"
+          if cfg.region == "us-central1"
+          else f"us-central1 approximation for {cfg.region}"
+      )
     spot_note = "; Spot prices vary" if spot else ""
-    summary["estimated_max_cost_usd"] = round(ceiling, 4)
+    summary["estimated_max_cost_usd"] = ceiling
     summary["estimated_max_cost_display"] = format_usd(ceiling)
     summary["cost_note"] = (
         f"estimate, list prices ({region_note}{spot_note}; VM time only,"
@@ -334,7 +358,10 @@ def apply_pilot_estimate(
   }
   waves = math.ceil(summary["task_count"] / summary["parallelism"])
   summary["estimated_wall_time_seconds"] = round(waves * per_task_seconds, 2)
-  prices = config.machine_hourly_rates(summary["machine_type"])
+  spot = summary["provisioning_model"] == "SPOT"
+  rate = config.effective_hourly_rate(
+      summary["machine_type"], spot, region=cfg.region
+  )
   per_task_label = f"{round(per_task_seconds, 2):g}"
   caveats = [
       "VM runtime only; excludes boot time, 1-min minimum, disks and network"
@@ -346,15 +373,17 @@ def apply_pilot_estimate(
       f" {pilot_machine or 'unknown machine'}; assumes each task does the same"
       f" work as the pilot ({'; '.join(caveats)})"
   )
-  if prices is not None:
-    spot = summary["provisioning_model"] == "SPOT"
-    rate = prices[0 if spot else 1]
+  if rate is not None:
     est_cost = summary["task_count"] * (per_task_seconds / 3600.0) * rate
     summary["estimated_cost_usd"] = round(est_cost, 4)
     summary["estimated_cost_display"] = format_usd(est_cost)
     note += "; list prices, Spot prices vary" if spot else "; list prices"
     if cfg.region != "us-central1":
-      note += f" (us-central1 approximation for {cfg.region})"
+      if config.is_gpu_machine_type(summary["machine_type"]):
+        mult = config.gpu_region_multiplier(cfg.region)
+        note += f" (us-central1 x {mult:g} regional factor for {cfg.region})"
+      else:
+        note += f" (us-central1 approximation for {cfg.region})"
   summary["estimate_note"] = note
   warnings = []
   if per_task_seconds > summary["max_run_seconds"]:
@@ -581,15 +610,27 @@ def build_card_fields(
   spot = summary["provisioning_model"] == "SPOT"
   retries = summary["max_retry_count"]
   region = summary.get("region", "us-central1")
-  price_basis = (
-      "list price" if region == "us-central1" else "~us-central1 list price"
-  )
+  machine_type = summary["machine_type"]
+  gpu_shape = config.GPU_SHAPES.get(machine_type)
+  if gpu_shape is not None:
+    boot_disk_gb = summary.get("boot_disk_gb", config.GPU_MIN_BOOT_DISK_GB)
+    machine_label = (
+        f"{machine_type} + {gpu_shape.accelerator_count}x"
+        f" {gpu_shape.display_name}, {boot_disk_gb}GB disk"
+    )
+  else:
+    machine_label = machine_type
+  if region == "us-central1":
+    price_basis = "list price"
+  elif gpu_shape is not None:
+    mult = config.gpu_region_multiplier(region)
+    price_basis = f"~{mult:g}x us-central1 list price"
+  else:
+    price_basis = "~us-central1 list price"
   fields = {
       "Estimate": estimate,
       "Input": summary.get("input_uri") or "none",
-      "Machine": (
-          f"{summary['machine_type']}, {'Spot' if spot else 'standard'} VMs"
-      ),
+      "Machine": f"{machine_label}, {'Spot' if spot else 'standard'} VMs",
       "MaxCost": (
           f"{card_usd(summary['estimated_max_cost_usd'])} VM-time ceiling"
           f" ({price_basis}, full time limit + retries)"

@@ -1067,6 +1067,35 @@ class HttpTest(unittest.TestCase):
     self.assertEqual(status, 504)
     self.assertIn("time budget", body["error"]["message"])
 
+  def test_build_app_logs_gpu_config(self):
+    gpu_env = dict(
+        _ENV,
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4,g2-standard-24",
+        GPU_VM_IMAGE="cos",
+        MAX_GPU_COST_USD="15",
+    )
+    with self.assertLogs(level="INFO") as logs:
+      app = mcp.build_app(gpu_env)
+    self.assertEqual(
+        app.cfg.gpu_machine_types, ("g2-standard-4", "g2-standard-24")
+    )
+    output = "\n".join(logs.output)
+    self.assertIn(
+        "GPU machine types enabled: g2-standard-4,g2-standard-24", output
+    )
+    self.assertIn("gpu_vm_image=cos", output)
+    self.assertIn("max_gpu_cost_usd=15.00", output)
+    self.assertIn("WARNING:root:GPU_VM_IMAGE=cos enabled:", output)
+    self.assertIn("--privileged", output)
+
+    deb_env = dict(gpu_env, GPU_VM_IMAGE="batch-debian")
+    with self.assertLogs(level="INFO") as deb_logs:
+      mcp.build_app(deb_env)
+    deb_out = "\n".join(deb_logs.output)
+    self.assertIn("gpu_vm_image=batch-debian", deb_out)
+    self.assertNotIn("--privileged", deb_out)
+
 
 if __name__ == "__main__":
   unittest.main()

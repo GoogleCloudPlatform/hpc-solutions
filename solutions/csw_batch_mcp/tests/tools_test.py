@@ -1445,5 +1445,240 @@ class LogsToolTest(unittest.TestCase):
     self.assertEqual(req_bad.call_count, 1)
 
 
+class GpuToolsTest(unittest.TestCase):
+
+  def test_gpu_schema_and_platform_preview_submit_roundtrip(self):
+    # Default CPU-only schema omits boot_disk_gb and GPU command guidance.
+    cpu_tools = {t["name"]: t for t in tools.tools_list_result(_cfg())["tools"]}
+    cpu_props = cpu_tools["submit_batch_job"]["inputSchema"]["properties"]
+    self.assertNotIn("boot_disk_gb", cpu_props)
+    self.assertEqual(
+        cpu_props["command"]["description"],
+        "Container command and arguments.",
+    )
+
+    # GPU+Debian schema omits the COS executable-command requirement.
+    deb_cfg = _cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="batch-debian",
+    )
+    deb_tools = {
+        t["name"]: t for t in tools.tools_list_result(deb_cfg)["tools"]
+    }
+    self.assertEqual(
+        deb_tools["submit_batch_job"]["inputSchema"]["properties"]["command"][
+            "description"
+        ],
+        "Container command and arguments.",
+    )
+
+    # GPU+COS schema exposes GPU shapes, caps, boot_disk_gb, COS command rule,
+    # and cost cap.
+    gpu_cfg = _cfg(
+        CONFIRMATION_MODE="platform",
+        CONFIRMATION_KEY="test-confirmation-key-1234567890",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4,g2-standard-24",
+        GPU_VM_IMAGE="cos",
+        MAX_GPU_TASKS="4",
+        MAX_GPU_PARALLELISM="2",
+        MAX_GPU_COST_USD="10",
+    )
+    gpu_tools = {
+        t["name"]: t for t in tools.tools_list_result(gpu_cfg)["tools"]
+    }
+    submit_spec = gpu_tools["submit_batch_job"]
+    props = submit_spec["inputSchema"]["properties"]
+    self.assertIn("boot_disk_gb", props)
+    self.assertIn("GPU_VM_IMAGE=cos", props["command"]["description"])
+    self.assertIn("g2-standard-24", props["machine_type"]["description"])
+    self.assertIn("GPU jobs: 1-4", props["task_count"]["description"])
+    self.assertIn("GPU jobs: 1-2", props["parallelism"]["description"])
+    self.assertIn("reject spot=true", props["spot"]["description"])
+    self.assertIn("$10.00 USD", submit_spec["description"])
+
+    args = {
+        "container_image": "us-docker.pkg.dev/proj/cuda/pytorch:cu124",
+        "command": ["/bin/bash", "-c", "nvidia-smi"],
+        "machine_type": "g2-standard-24",
+        "boot_disk_gb": 120,
+        "max_run_seconds": 600,
+        "max_retry_count": 0,
+        "output_uri": "gs://out-bkt/gpu",
+    }
+    preview = tools.tool_preview(gpu_cfg, _SA_TOK, _USER, args)
+    self.assertEqual(preview["status"], "preview_ready")
+    self.assertEqual(
+        preview["card_fields"]["Machine"],
+        "g2-standard-24 + 2x NVIDIA L4, 120GB disk, standard VMs",
+    )
+    self.assertEqual(preview["summary"]["boot_disk_gb"], 120)
+
+    created_job = _job(
+        job_id=preview["summary"]["job_id"],
+        output=preview["summary"]["output_uri"],
+        state="QUEUED",
+        task_count=1,
+    )
+    submit_args = dict(
+        args,
+        **preview["card_fields"],
+        confirmation_token=preview["confirmation_token"],
+        max_cost_usd=preview["summary"]["estimated_max_cost_usd"],
+    )
+    with mock.patch.object(
+        jobs, "google_request", return_value=created_job
+    ) as req:
+      submitted = tools.tool_submit(gpu_cfg, _SA_TOK, _USER, submit_args)
+    self.assertEqual(submitted["job_id"], preview["summary"]["job_id"])
+    posted_body = req.call_args[0][3]
+    self.assertTrue(
+        posted_body["allocationPolicy"]["instances"][0]["installGpuDrivers"]
+    )
+    self.assertEqual(
+        posted_body["allocationPolicy"]["instances"][0]["policy"][
+            "accelerators"
+        ],
+        [{"type": "nvidia-l4", "count": "2"}],
+    )
+    self.assertEqual(
+        posted_body["allocationPolicy"]["instances"][0]["policy"]["bootDisk"],
+        {"image": "batch-cos", "sizeGb": "120"},
+    )
+    self.assertEqual(
+        posted_body["taskGroups"][0]["taskSpec"]["runnables"][0]["container"][
+            "options"
+        ],
+        "--shm-size=16g",
+    )
+
+  def test_get_batch_job_and_submit_map_quota_and_stockout_errors(self):
+    cfg = _cfg(
+        REQUIRE_CONFIRMATION="false",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="cos",
+    )
+    failed_quota_job = _job(state="FAILED")
+    failed_quota_job["allocationPolicy"] = {
+        "instances": [{
+            "policy": {
+                "machineType": "g2-standard-4",
+                "accelerators": [{"type": "nvidia-l4", "count": "1"}],
+            }
+        }]
+    }
+    failed_quota_job["status"]["statusEvents"] = [
+        {"description": "Failed due to CODE_GCE_QUOTA_EXCEEDED"}
+    ]
+    with mock.patch.object(
+        jobs, "google_request", return_value=failed_quota_job
+    ):
+      got = tools.tool_get(cfg, _SA_TOK, _USER, {"job_id": "j1"})
+    self.assertIn("error_hint", got)
+    self.assertIn("Quota exceeded", got["error_hint"])
+    self.assertIn("us-central1", got["error_hint"])
+    self.assertEqual(got["accelerators"], [{"type": "nvidia-l4", "count": 1}])
+
+    # Active SCHEDULED job with quota event replaces next_step so the agent
+    # stops polling instead of contradicting error_hint; READ_ONLY_TOOLS=true
+    # omits cancel_batch_job from both error_hint and next_step.
+    scheduled_quota_job = _job(state="SCHEDULED")
+    scheduled_quota_job["allocationPolicy"] = failed_quota_job[
+        "allocationPolicy"
+    ]
+    scheduled_quota_job["status"]["statusEvents"] = [
+        {"description": "Quota 'NVIDIA_L4_GPUS' exceeded in us-central1"}
+    ]
+    with mock.patch.object(
+        jobs, "google_request", return_value=scheduled_quota_job
+    ):
+      got_sched = tools.tool_get(cfg, _SA_TOK, _USER, {"job_id": "j1"})
+    self.assertIn("Quota exceeded", got_sched["error_hint"])
+    self.assertIn("Stop polling", got_sched["next_step"])
+    self.assertIn("cancel_batch_job", got_sched["next_step"])
+
+    ro_cfg = _cfg(
+        READ_ONLY_TOOLS="true",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="cos",
+    )
+    with mock.patch.object(
+        jobs, "google_request", return_value=scheduled_quota_job
+    ):
+      got_ro = tools.tool_get(ro_cfg, _SA_TOK, _USER, {"job_id": "j1"})
+    self.assertIn("Quota exceeded", got_ro["error_hint"])
+    self.assertNotIn("cancel_batch_job", got_ro["error_hint"])
+    self.assertIn("Stop polling", got_ro["next_step"])
+    self.assertNotIn("cancel_batch_job", got_ro["next_step"])
+
+    # HTTP 429 alone and RESOURCE_EXHAUSTED alone each map to a non-retrying
+    # ToolError without retrying.
+    for http_code, rpc_status in ((429, ""), (503, "RESOURCE_EXHAUSTED")):
+      with (
+          self.subTest(http_code=http_code, rpc_status=rpc_status),
+          mock.patch.object(
+              jobs,
+              "google_request",
+              side_effect=jobs.HttpToolError(
+                  http_code,
+                  f"Cloud Batch POST failed: HTTP {http_code}",
+                  err_status=rpc_status,
+              ),
+          ) as req,
+          self.assertRaises(config.ToolError) as err,
+      ):
+        tools.tool_submit(
+            cfg,
+            _SA_TOK,
+            _USER,
+            {
+                "container_image": "us-docker.pkg.dev/proj/cuda/pytorch:cu124",
+                "command": ["/bin/bash", "-c", "nvidia-smi"],
+                "machine_type": "g2-standard-4",
+                "output_uri": "gs://out-bkt/gpu",
+            },
+        )
+      self.assertEqual(req.call_count, 1)
+      self.assertIn(
+          "Quota or capacity exhausted in us-central1", str(err.exception)
+      )
+      self.assertIn("Do not retry", str(err.exception))
+
+    # Non-409/429/RESOURCE_EXHAUSTED HttpToolError propagates untouched.
+    for http_code, rpc_status in (
+        (403, "PERMISSION_DENIED"),
+        (500, "INTERNAL"),
+    ):
+      with (
+          self.subTest(passthrough=http_code),
+          mock.patch.object(
+              jobs,
+              "google_request",
+              side_effect=jobs.HttpToolError(
+                  http_code,
+                  f"Cloud Batch POST failed: HTTP {http_code} ({rpc_status})",
+                  err_status=rpc_status,
+              ),
+          ),
+          self.assertRaises(jobs.HttpToolError) as err,
+      ):
+        tools.tool_submit(
+            cfg,
+            _SA_TOK,
+            _USER,
+            {
+                "container_image": "us-docker.pkg.dev/proj/cuda/pytorch:cu124",
+                "command": ["/bin/bash", "-c", "nvidia-smi"],
+                "machine_type": "g2-standard-4",
+                "output_uri": "gs://out-bkt/gpu",
+            },
+        )
+      self.assertEqual(err.exception.status, http_code)
+      self.assertIn(rpc_status, str(err.exception))
+
+
 if __name__ == "__main__":
   unittest.main()

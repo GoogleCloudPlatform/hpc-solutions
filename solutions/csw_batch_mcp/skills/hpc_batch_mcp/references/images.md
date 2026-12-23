@@ -79,12 +79,26 @@ libraries, or compiled binaries not on the default VM image:
         `["/bin/bash", "-c", "<script>"]` (or `["/bin/sh", "-c", "<posix>"]`
         only if the image lacks `/bin/bash`, using
         [the POSIX `sh` fallback](scripts.md#posix-sh-fallback)).
-    -   For images whose **entrypoint is already `/bin/bash` or `/bin/sh`**,
-        pass `["-c", "<script>"]` (passing `["/bin/bash", "-c", ...]` would run
-        `bash /bin/bash -c ...` and fail).
-    -   For images with a **fixed tool entrypoint**, pass the tool's CLI
-        arguments directly in `command`. Verify the entrypoint behavior in the
-        1-task pilot.
+    -   For CPU jobs (and GPU jobs on `GPU_VM_IMAGE=batch-debian`) whose
+        **entrypoint is already `/bin/bash` or `/bin/sh`**, pass
+        `["-c", "<script>"]` (passing `["/bin/bash", "-c", ...]` would run
+        `bash /bin/bash -c ...` and fail). This does **not** apply to GPU jobs
+        on Container-Optimized OS (`GPU_VM_IMAGE=cos`, see below).
+    -   For CPU jobs (and GPU jobs on `GPU_VM_IMAGE=batch-debian`) with a
+        **fixed tool entrypoint**, pass the tool's CLI arguments directly in
+        `command`. Verify the entrypoint behavior in the 1-task pilot.
+    -   **GPU jobs on Container-Optimized OS (`GPU_VM_IMAGE=cos`):** Cloud Batch
+        overrides the container entrypoint with a `/bin/sh` wrapper script that
+        exports NVIDIA driver paths and then executes `command` directly.
+        Because the wrapper executes `command` rather than passing flags to
+        `/bin/sh`, `command` must always be non-empty and start with an
+        executable without leading or trailing whitespace (for example
+        `["/bin/bash", "-c", "..."]` or `["python3", ...]`) — never empty `[]`
+        or flag-only `["-c", "..."]`. Keep CUDA images under
+        `ALLOWED_IMAGE_PREFIXES` (such as your project's Artifact Registry or
+        Google Deep Learning Containers under
+        `us-docker.pkg.dev/deeplearning-platform-release/`), and never pass
+        `--gpus all` or install drivers at run time.
 -   **Container isolation:** The server automatically mounts `$OUTPUT_DIR`
     (`/mnt/disks/output`) and, when `input_uri` is set, `$INPUT_DIR`
     (`/mnt/disks/input`, read-only, readable by non-root users) into the

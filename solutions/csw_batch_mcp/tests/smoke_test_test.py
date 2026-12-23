@@ -95,6 +95,9 @@ class _FakeCloudBackend:
           "CANCELLED",
       ),
       ok_bytes: bytes = b"hello\n",
+      gpu_bytes: bytes | None = None,
+      job1_status_events: list[dict[str, str]] | None = None,
+      job2_status_events: list[dict[str, str]] | None = None,
       empty_log_polls: int = 1,
       log_text: str = "csw-batch-mcp smoke ok",
       fail_cancel: bool = False,
@@ -106,6 +109,9 @@ class _FakeCloudBackend:
     self.job2_cancel_states = list(job2_cancel_states)
     self.job2_cancel_poll_index = 0
     self.ok_bytes = ok_bytes
+    self.gpu_bytes = gpu_bytes
+    self.job1_status_events = job1_status_events
+    self.job2_status_events = job2_status_events
     self.empty_log_polls = empty_log_polls
     self.log_polls = 0
     self.log_text = log_text
@@ -161,14 +167,20 @@ class _FakeCloudBackend:
       rec = self.jobs_by_id[job_id]
       if self.job_order and job_id == self.job_order[0]:
         idx = min(self.job1_poll_index, len(self.job1_states) - 1)
-        rec["status"] = {"state": self.job1_states[idx]}
+        status: dict[str, object] = {"state": self.job1_states[idx]}
+        if self.job1_status_events is not None:
+          status["statusEvents"] = self.job1_status_events
+        rec["status"] = status
         self.job1_poll_index += 1
       elif len(self.job_order) >= 2 and job_id == self.job_order[1]:
         if job_id in self.cancel_calls:
           idx = min(
               self.job2_cancel_poll_index, len(self.job2_cancel_states) - 1
           )
-          rec["status"] = {"state": self.job2_cancel_states[idx]}
+          status2: dict[str, object] = {"state": self.job2_cancel_states[idx]}
+          if self.job2_status_events is not None:
+            status2["statusEvents"] = self.job2_status_events
+          rec["status"] = status2
           self.job2_cancel_poll_index += 1
       return rec
 
@@ -179,16 +191,23 @@ class _FakeCloudBackend:
         and path.endswith("/o")
     ):
       prefix = qs.get("prefix", [""])[0]
-      return {
-          "items": [{
-              "name": f"{prefix}ok.txt",
-              "size": str(len(self.ok_bytes)),
-              "updated": "2026-12-15T10:01:00Z",
-          }]
-      }
+      items = [{
+          "name": f"{prefix}ok.txt",
+          "size": str(len(self.ok_bytes)),
+          "updated": "2026-12-15T10:01:00Z",
+      }]
+      if self.gpu_bytes is not None:
+        items.append({
+            "name": f"{prefix}gpu.txt",
+            "size": str(len(self.gpu_bytes)),
+            "updated": "2026-12-15T10:01:00Z",
+        })
+      return {"items": items}
 
     # Get GCS object metadata.
     if method == "GET" and "/storage/v1/b/" in path and "/o/" in path:
+      if self.gpu_bytes is not None and path.endswith("gpu.txt"):
+        return {"size": str(len(self.gpu_bytes))}
       return {"size": str(len(self.ok_bytes))}
 
     # List Cloud Logging entries.
@@ -212,7 +231,9 @@ class _FakeCloudBackend:
   def google_get_bytes(
       self, url: str, token: str, limit: int, timeout: float = 30
   ) -> bytes:
-    del url, token, timeout
+    del token, timeout
+    if self.gpu_bytes is not None and "gpu.txt" in url:
+      return self.gpu_bytes[:limit]
     return self.ok_bytes[:limit]
 
 
@@ -1390,6 +1411,319 @@ class EndToEndSmokeTest(unittest.TestCase):
     self.assertNotIn(live_secret, str(cm2.exception))
     self.assertNotIn(live_secret, "\n".join(logs))
 
+  def test_gpu_mode_full_flow_verifies_nvidia_smi_and_card(self):
+    backend = _FakeCloudBackend(gpu_bytes=b"NVIDIA L4, 23034 MiB\n")
+    report, _, _ = self._run_against_fixture(
+        env_overrides={
+            "CONFIRMATION_MODE": "platform",
+            "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+            "GPU_MACHINE_TYPES": "g2-standard-4,g2-standard-24",
+            "GPU_VM_IMAGE": "cos",
+        },
+        backend=backend,
+        cfg_overrides={
+            "mode": "platform",
+            "gpu": True,
+            "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+        },
+    )
+    self.assertEqual(len(backend.job_order), 2)
+    job1_spec = backend.jobs_by_id[backend.job_order[0]]
+    inst = job1_spec["allocationPolicy"]["instances"][0]
+    self.assertTrue(inst["installGpuDrivers"])
+    self.assertEqual(inst["policy"]["machineType"], "g2-standard-4")
+    self.assertEqual(inst["policy"]["provisioningModel"], "STANDARD")
+    self.assertEqual(
+        inst["policy"]["accelerators"], [{"type": "nvidia-l4", "count": "1"}]
+    )
+    task_spec = job1_spec["taskGroups"][0]["taskSpec"]
+    self.assertEqual(task_spec["maxRetryCount"], 0)
+    commands = task_spec["runnables"][0]["container"]["commands"]
+    self.assertEqual(commands[:2], ["/bin/bash", "-c"])
+    self.assertIn("nvidia-smi", commands[2])
+    step_by_name = {step.name: step for step in report.steps}
+    self.assertIn("gpu_nvidia_smi", step_by_name)
+    self.assertIn("NVIDIA L4", step_by_name["gpu_nvidia_smi"].detail)
+    self.assertTrue(all(step.status == "PASS" for step in report.steps))
+
+  def test_gpu_mode_requires_container_image(self):
+    backend = _FakeCloudBackend()
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "--gpu requires --container-image"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend,
+          cfg_overrides={"mode": "platform", "gpu": True},
+      )
+    self.assertEqual(backend.job_order, [])
+
+  def test_gpu_mode_fails_fast_on_quota_error_hint_and_cancels(self):
+    backend = _FakeCloudBackend(
+        job1_states=("SCHEDULED",),
+        job1_status_events=[
+            {"description": "Quota 'NVIDIA_L4_GPUS' exceeded in us-central1"}
+        ],
+    )
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "blocked in state SCHEDULED.*Quota exceeded"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+    self.assertEqual(backend.cancel_calls, [backend.job_order[0]])
+
+  def test_gpu_mode_fails_when_gpu_txt_missing(self):
+    backend = _FakeCloudBackend(gpu_bytes=None)
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "did not contain gpu.txt"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+  def test_gpu_mode_rejects_cpu_machine_before_submit_and_checks_count(self):
+    # Passing a CPU machine_type with --gpu fails during preflight before any
+    # billed Batch job is created.
+    backend = _FakeCloudBackend()
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError,
+        "machine_type='e2-standard-4' missing valid gpu metadata",
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "machine_type": "e2-standard-4",
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+    self.assertEqual(backend.job_order, [])
+
+    # 2-GPU shape with only 1 nvidia-smi line fails gpu.txt count check.
+    backend_mismatch = _FakeCloudBackend(gpu_bytes=b"NVIDIA L4, 23034 MiB\n")
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "reported 1 GPU\\(s\\), expected 2"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-24",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend_mismatch,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "machine_type": "g2-standard-24",
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+    # 2-GPU shape with 1 valid GPU line + 1 non-NVIDIA warning line fails.
+    backend_mixed = _FakeCloudBackend(
+        gpu_bytes=b"NVIDIA L4, 23034 MiB\nWARNING: unrelated message\n"
+    )
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "did not report an NVIDIA GPU on every line"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-24",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend_mixed,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "machine_type": "g2-standard-24",
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+  def test_gpu_chat_mode_and_job2_cancel_ignores_error_hint(self):
+    # Chat mode works with --gpu, and Job 2 cancel polling waits for CANCELLED
+    # even if an intermediate SCHEDULED poll carries an error_hint.
+    backend = _FakeCloudBackend(
+        gpu_bytes=b"NVIDIA L4, 23034 MiB\nNVIDIA L4, 23034 MiB\n",
+        job2_cancel_states=(
+            "SCHEDULED",
+            "CANCELLATION_IN_PROGRESS",
+            "CANCELLED",
+        ),
+        job2_status_events=[
+            {"description": "Quota 'NVIDIA_L4_GPUS' exceeded in us-central1"}
+        ],
+    )
+    report, _, _ = self._run_against_fixture(
+        env_overrides={
+            "CONFIRMATION_MODE": "chat",
+            "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+            "GPU_MACHINE_TYPES": "g2-standard-24",
+            "GPU_VM_IMAGE": "cos",
+        },
+        backend=backend,
+        cfg_overrides={
+            "mode": "chat",
+            "gpu": True,
+            "machine_type": "g2-standard-24",
+            "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+        },
+    )
+    self.assertEqual(report.mode, "chat")
+    self.assertEqual(len(backend.job_order), 2)
+    self.assertTrue(all(step.status == "PASS" for step in report.steps))
+
+  def test_cpu_mode_does_not_fail_fast_on_transient_stockout_hint(self):
+    backend = _FakeCloudBackend(
+        job1_states=("SCHEDULED", "RUNNING", "SUCCEEDED"),
+        job1_status_events=[
+            {"description": "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED"}
+        ],
+    )
+    report, _, _ = self._run_against_fixture(
+        env_overrides={"CONFIRMATION_MODE": "platform"},
+        backend=backend,
+        cfg_overrides={"mode": "platform"},
+    )
+    self.assertTrue(all(step.status == "PASS" for step in report.steps))
+
+  def test_gpu_error_diagnostics_accelerators_and_sanitization(self):
+    # Direct FAILED transition appends error_hint to diagnostic.
+    backend_fail = _FakeCloudBackend(
+        job1_states=("FAILED",),
+        job1_status_events=[
+            {"description": "Quota 'NVIDIA_L4_GPUS' exceeded in us-central1"}
+        ],
+        empty_log_polls=0,
+    )
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError,
+        "ended in state 'FAILED'.*error_hint: Quota exceeded",
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=backend_fail,
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+    # Missing or wrong-count accelerators on SUCCEEDED GPU job raises.
+    real_call_tool = smoke_test.McpClient.call_tool
+
+    def strip_acc(client, name, arguments, token):
+      res = real_call_tool(client, name, arguments, token)
+      if name == "get_batch_job" and res.get("state") == "SUCCEEDED":
+        res = dict(res, accelerators=[{"type": "nvidia-l4", "count": 99}])
+      return res
+
+    with (
+        mock.patch.object(
+            smoke_test.McpClient,
+            "call_tool",
+            side_effect=strip_acc,
+            autospec=True,
+        ),
+        self.assertRaisesRegex(
+            smoke_test.SmokeError, "missing expected accelerator"
+        ),
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=_FakeCloudBackend(gpu_bytes=b"NVIDIA L4, 23034 MiB\n"),
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+    # Non-NVIDIA gpu.txt content raises.
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "did not report an NVIDIA GPU"
+    ):
+      self._run_against_fixture(
+          env_overrides={
+              "CONFIRMATION_MODE": "platform",
+              "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/demo/",
+              "GPU_MACHINE_TYPES": "g2-standard-4",
+              "GPU_VM_IMAGE": "cos",
+          },
+          backend=_FakeCloudBackend(gpu_bytes=b"no devices found\n"),
+          cfg_overrides={
+              "mode": "platform",
+              "gpu": True,
+              "container_image": "us-docker.pkg.dev/demo/cuda/pytorch:cu124",
+          },
+      )
+
+    # _validate_gpu_preflight rejects bad Machine card row, and
+    # _sanitize_snippet replaces control chars and caps length.
+    with self.assertRaisesRegex(
+        smoke_test.SmokeError, "card_fields\\['Machine'\\]"
+    ):
+      smoke_test._validate_gpu_preflight(
+          {
+              "summary": {"gpu": {"type": "nvidia-l4", "count": 1}},
+              "card_fields": {"Machine": "g2-standard-4, Spot VMs"},
+          },
+          "platform",
+          "g2-standard-4",
+      )
+    sanitized = smoke_test._sanitize_snippet("ok\x9b\x1b" + "x" * 400)
+    self.assertTrue(sanitized.startswith("ok??"))
+    self.assertEqual(len(sanitized), smoke_test._MAX_ERROR_SNIPPET)
+
 
 class MainCliTest(unittest.TestCase):
 
@@ -1518,6 +1852,58 @@ class MainCliTest(unittest.TestCase):
       ])
     self.assertEqual(rc, 0)
     self.assertEqual(captured_refresher, [_REFRESHED_TOKEN])
+
+  def test_main_gpu_flag_and_timeout_defaults(self):
+    fake_report = smoke_test.SmokeReport(
+        mode="platform",
+        steps=[smoke_test.StepResult("health", "PASS", "ok")],
+    )
+    cases = (
+        ("cpu default timeout", [], False, 600.0),
+        (
+            "gpu default timeout",
+            ["--gpu", "--container-image", "us-docker.pkg.dev/p/r/cuda:v1"],
+            True,
+            900.0,
+        ),
+        (
+            "gpu explicit timeout",
+            [
+                "--gpu",
+                "--container-image",
+                "us-docker.pkg.dev/p/r/cuda:v1",
+                "--timeout",
+                "1200",
+            ],
+            True,
+            1200.0,
+        ),
+    )
+    for name, extra_argv, want_gpu, want_timeout in cases:
+      with (
+          self.subTest(name),
+          mock.patch.dict(
+              "os.environ", {"MCP_BEARER_TOKEN": _ALLOWED_TOKEN}, clear=True
+          ),
+          mock.patch.object(
+              smoke_test,
+              "run_smoke_test",
+              return_value=fake_report,
+              autospec=True,
+          ) as run_mock,
+          contextlib.redirect_stdout(io.StringIO()),
+      ):
+        rc = smoke_test.main([
+            "--url",
+            "https://svc.run.app",
+            "--output-uri",
+            "gs://demo-out/",
+            *extra_argv,
+        ])
+      self.assertEqual(rc, 0)
+      cfg_passed = run_mock.call_args[0][0]
+      self.assertEqual(cfg_passed.gpu, want_gpu)
+      self.assertEqual(cfg_passed.job_timeout_seconds, want_timeout)
 
 
 if __name__ == "__main__":

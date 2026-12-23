@@ -25,10 +25,11 @@ Prerequisites and cost:
     (and for `--denied-token-cmd`, if used — for an impersonated service
     account, that is the service account's numeric unique ID); do not widen
     `ALLOWED_CLIENT_IDS` on a production deployment just to run smoke tests.
-  - Each run submits two short billed Spot Batch jobs (one completes, one is
-    cancelled) and leaves `ok.txt` under the job's anchored `output_uri`
-    (`<allowed_output_prefix><user_hash>/<subpath>/<job_id>/`) for you to clean
-    up afterward.
+  - Each run submits two short billed Batch jobs (Spot by default, or
+    on-demand GPU jobs when `--gpu` is set: one completes, one is cancelled)
+    and leaves `ok.txt` (plus `gpu.txt` under `--gpu`) under the job's anchored
+    `output_uri` (`<allowed_output_prefix><user_hash>/<subpath>/<job_id>/`) for
+    you to clean up afterward.
 
 Exercises:
   1. `GET /` health check
@@ -38,12 +39,12 @@ Exercises:
   4. MCP `initialize` + `notifications/initialized`
   5. `tools/list` (8 tools in platform mode, 7 in chat mode)
   6. `preview_batch_job` (platform mode) + `submit_batch_job` for a 1-task
-     Spot job writing `ok.txt`
+     job writing `ok.txt` (and `nvidia-smi` output to `gpu.txt` with `--gpu`)
   7. `list_batch_jobs` + `get_batch_job` poll to `SUCCEEDED`
   8. `list_job_outputs`
-  9. `read_output_text` (verifying `"hello"`)
+  9. `read_output_text` (verifying `"hello"`, plus `gpu.txt` with `--gpu`)
   10. `get_job_logs` (verifying task stdout marker)
-  11. Second 1-task Spot job + `cancel_batch_job` -> `CANCELLED`
+  11. Second 1-task job + `cancel_batch_job` -> `CANCELLED`
   12. `DELETE /mcp` session close (HTTP 204)
 
 Example (against a dedicated test deployment; pass the load balancer HTTPS URL
@@ -110,6 +111,10 @@ _MAX_TOKEN_LENGTH = 4096
 
 _OK_FILENAME = "ok.txt"
 _OK_CONTENT = "hello"
+_GPU_FILENAME = "gpu.txt"
+_DEFAULT_GPU_MACHINE_TYPE = "g2-standard-4"
+_DEFAULT_JOB_TIMEOUT_SECONDS = 600.0
+_DEFAULT_GPU_JOB_TIMEOUT_SECONDS = 900.0
 _LOG_MARKER = "csw-batch-mcp smoke ok"
 _MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 # Exceeds the server's 60s request deadline so slow tool calls do not time out
@@ -348,8 +353,9 @@ class SmokeConfig:
   mode: str = "auto"  # "auto", "platform", or "chat"
   machine_type: str | None = None
   container_image: str | None = None
+  gpu: bool = False
   poll_interval_seconds: float = 15.0
-  job_timeout_seconds: float = 600.0
+  job_timeout_seconds: float = _DEFAULT_JOB_TIMEOUT_SECONDS
   cancel_timeout_seconds: float = 180.0
   logs_timeout_seconds: float = 60.0
   logs_poll_interval_seconds: float = 5.0
@@ -560,16 +566,20 @@ def _build_job_args(
 ) -> dict[str, Any]:
   args: dict[str, Any] = {
       "task_count": 1,
-      "spot": True,
+      "spot": not cfg.gpu,
       "max_run_seconds": 300,
       "max_retry_count": max_retry_count,
       "output_uri": cfg.output_uri,
   }
-  if cfg.machine_type:
-    args["machine_type"] = cfg.machine_type
+  machine_type = cfg.machine_type or (
+      _DEFAULT_GPU_MACHINE_TYPE if cfg.gpu else None
+  )
+  if machine_type:
+    args["machine_type"] = machine_type
   if cfg.container_image:
     args["container_image"] = cfg.container_image
-    args["command"] = ["/bin/sh", "-c", container_shell_cmd]
+    shell = "/bin/bash" if cfg.gpu else "/bin/sh"
+    args["command"] = [shell, "-c", container_shell_cmd]
   else:
     args["script"] = script
   return args
@@ -728,6 +738,9 @@ def _submit_job(
     submit_args["confirmation_token"] = conf_token
     expected_label = "confirmation summary"
 
+  if ctx.cfg.gpu:
+    _validate_gpu_preflight(preflight, mode, job_args.get("machine_type"))
+
   if on_job_created:
     on_job_created(expected_job_id)
   submitted = ctx.call_tool("submit_batch_job", submit_args)
@@ -746,6 +759,43 @@ def _submit_job(
         f" job_id {expected_job_id!r}"
     )
   return expected_job_id, submitted, preflight
+
+
+def _validate_gpu_preflight(
+    preflight: Mapping[str, Any], mode: str, machine_type: Any
+) -> tuple[str, int]:
+  """Validates GPU summary and card fields before submitting a billed job."""
+  summary = preflight.get("summary")
+  gpu_meta = summary.get("gpu") if isinstance(summary, dict) else None
+  gpu_type = gpu_meta.get("type") if isinstance(gpu_meta, dict) else None
+  gpu_count = gpu_meta.get("count") if isinstance(gpu_meta, dict) else None
+  if (
+      not isinstance(gpu_type, str)
+      or not gpu_type
+      or isinstance(gpu_count, bool)
+      or not isinstance(gpu_count, int)
+      or gpu_count <= 0
+  ):
+    raise SmokeError(
+        f"GPU preflight summary for machine_type={machine_type!r} missing valid"
+        f" gpu metadata: {gpu_meta!r}"
+    )
+  if mode == "platform":
+    card_fields = preflight.get("card_fields")
+    machine_card = (
+        card_fields.get("Machine", "") if isinstance(card_fields, dict) else ""
+    )
+    if (
+        not isinstance(machine_card, str)
+        or "NVIDIA" not in machine_card
+        or "disk" not in machine_card
+        or "standard VMs" not in machine_card
+    ):
+      raise SmokeError(
+          "GPU preview card_fields['Machine'] missing GPU/disk/standard"
+          f" details: {machine_card!r}"
+      )
+  return gpu_type, gpu_count
 
 
 def _cancel_job(ctx: _RunContext, mode: str, job_id: str) -> dict[str, Any]:
@@ -823,7 +873,9 @@ def _poll_until_terminal(
     *,
     timeout_seconds: float,
     poll_interval_seconds: float,
+    fail_on_error_hint: bool = False,
 ) -> dict[str, Any]:
+  """Polls `get_batch_job` until `state` leaves `ACTIVE_STATES` or times out."""
   start = ctx.clock()
   deadline = start + timeout_seconds
   last_state: str | None = None
@@ -840,6 +892,13 @@ def _poll_until_terminal(
       last_state = state
     if state not in ACTIVE_STATES:
       return status
+    if fail_on_error_hint:
+      error_hint = status.get("error_hint")
+      if isinstance(error_hint, str) and error_hint:
+        raise SmokeError(
+            f"job {job_id} blocked in state {state}:"
+            f" {_sanitize_snippet(error_hint)}"
+        )
     remaining = deadline - ctx.clock()
     if remaining <= 0:
       raise SmokeError(
@@ -921,6 +980,10 @@ def _validate_smoke_inputs(
   if not cfg.output_uri.startswith("gs://"):
     raise SmokeError(
         f"--output-uri must be a gs://bucket/prefix URI, got {cfg.output_uri!r}"
+    )
+  if cfg.gpu and not cfg.container_image:
+    raise SmokeError(
+        "--gpu requires --container-image (an allowlisted CUDA container image)"
     )
   _validate_positive_timing(cfg.poll_interval_seconds, "poll_interval_seconds")
   _validate_positive_timing(cfg.job_timeout_seconds, "job_timeout_seconds")
@@ -1050,23 +1113,58 @@ def _run_mcp_handshake_and_list_tools(ctx: _RunContext) -> str:
   return effective_mode
 
 
-def _submit_and_await_job1(ctx: _RunContext, effective_mode: str) -> str:
-  # 6. Job 1: preview (platform) + submit 1-task Spot job writing ok.txt.
+def _find_output(
+    objects: Sequence[Any], filename: str
+) -> dict[str, Any] | None:
+  """Returns the first output object whose URI ends with `/{filename}`."""
+  return next(
+      (
+          obj
+          for obj in objects
+          if isinstance(obj, dict)
+          and isinstance(obj.get("uri"), str)
+          and obj["uri"].endswith(f"/{filename}")
+      ),
+      None,
+  )
+
+
+def _sanitize_snippet(text: str) -> str:
+  """Replaces non-printable ASCII characters and caps length for stdout."""
+  cleaned = "".join(ch if " " <= ch <= "~" else "?" for ch in text)
+  return cleaned[:_MAX_ERROR_SNIPPET]
+
+
+def _submit_and_await_job1(
+    ctx: _RunContext, effective_mode: str
+) -> tuple[str, int | None]:
+  # 6. Job 1: preview (platform) + submit 1-task job writing ok.txt (plus
+  # nvidia-smi output to gpu.txt when --gpu is enabled).
   job1_script = (
       "#!/bin/bash\n"
       "set -euo pipefail\n"
       f'printf "%s\\n" "{_OK_CONTENT}" > "$OUTPUT_DIR/{_OK_FILENAME}"\n'
       f'echo "{_LOG_MARKER}"\n'
   )
-  job1_cmd = (
-      f'printf "%s\\n" "{_OK_CONTENT}" > "$OUTPUT_DIR/{_OK_FILENAME}"'
-      f' && echo "{_LOG_MARKER}"'
-  )
+  if ctx.cfg.gpu:
+    job1_cmd = (
+        "set -euo pipefail; "
+        "nvidia-smi --query-gpu=name,memory.total --format=csv,noheader"
+        f' > "$OUTPUT_DIR/{_GPU_FILENAME}"'
+        f' && cat "$OUTPUT_DIR/{_GPU_FILENAME}"'
+        f' && printf "%s\\n" "{_OK_CONTENT}" > "$OUTPUT_DIR/{_OK_FILENAME}"'
+        f' && echo "{_LOG_MARKER}"'
+    )
+  else:
+    job1_cmd = (
+        f'printf "%s\\n" "{_OK_CONTENT}" > "$OUTPUT_DIR/{_OK_FILENAME}"'
+        f' && echo "{_LOG_MARKER}"'
+    )
   job1_args = _build_job_args(
       ctx.cfg,
       script=job1_script,
       container_shell_cmd=job1_cmd,
-      max_retry_count=1,
+      max_retry_count=0 if ctx.cfg.gpu else 1,
   )
   job1_id, job1_submitted, job1_preflight = _submit_job(
       ctx,
@@ -1081,6 +1179,11 @@ def _submit_and_await_job1(ctx: _RunContext, effective_mode: str) -> str:
         f"submit_batch_job unexpected output_uri {job1_out!r} for {job1_id}"
     )
   ctx.report.job1_output_uri = job1_out
+  expected_gpu: tuple[str, int] | None = None
+  if ctx.cfg.gpu:
+    expected_gpu = _validate_gpu_preflight(
+        job1_preflight, effective_mode, job1_args.get("machine_type")
+    )
   if effective_mode == "platform":
     ceiling = job1_preflight["summary"]["estimated_max_cost_usd"]
     card_count = len(job1_preflight["card_fields"])
@@ -1110,10 +1213,14 @@ def _submit_and_await_job1(ctx: _RunContext, effective_mode: str) -> str:
       job1_id,
       timeout_seconds=ctx.cfg.job_timeout_seconds,
       poll_interval_seconds=ctx.cfg.poll_interval_seconds,
+      fail_on_error_hint=ctx.cfg.gpu,
   )
   ctx.untrack_active(job1_id)
   if job1_final.get("state") != "SUCCEEDED":
-    diag = ""
+    diag_parts: list[str] = []
+    hint = job1_final.get("error_hint")
+    if isinstance(hint, str) and hint:
+      diag_parts.append(f"error_hint: {_sanitize_snippet(hint)}")
     try:
       fail_logs = ctx.call_tool(
           "get_job_logs", {"job_id": job1_id, "limit": 20}
@@ -1122,33 +1229,36 @@ def _submit_and_await_job1(ctx: _RunContext, effective_mode: str) -> str:
       if isinstance(entries, list):
         tail = [e.get("text", "") for e in entries[-5:] if isinstance(e, dict)]
         if tail:
-          diag = f"; recent logs: {tail}"
+          diag_parts.append(f"recent logs: {tail}")
     except SmokeError:
       pass
+    diag = f"; {'; '.join(diag_parts)}" if diag_parts else ""
     raise SmokeError(
         f"job {job1_id} ended in state {job1_final.get('state')!r}, expected"
         f" SUCCEEDED{diag}"
     )
+  if expected_gpu is not None:
+    expected_type, expected_count = expected_gpu
+    accelerators = job1_final.get("accelerators")
+    expected_acc = {"type": expected_type, "count": expected_count}
+    if not isinstance(accelerators, list) or expected_acc not in accelerators:
+      raise SmokeError(
+          f"GPU job {job1_id} status missing expected accelerator"
+          f" {expected_acc!r}: {job1_final!r}"
+      )
   ctx.record("get_batch_job", f"{job1_id} reached SUCCEEDED")
-  return job1_id
+  return job1_id, (expected_gpu[1] if expected_gpu is not None else None)
 
 
-def _verify_job1_outputs_and_logs(ctx: _RunContext, job1_id: str) -> None:
+def _verify_job1_outputs_and_logs(
+    ctx: _RunContext, job1_id: str, expected_gpu_count: int | None = None
+) -> None:
   # 8. list_job_outputs.
   outputs = ctx.call_tool("list_job_outputs", {"job_id": job1_id})
   objects = outputs.get("objects")
   if not isinstance(objects, list):
     raise SmokeError(f"list_job_outputs returned non-list objects: {outputs}")
-  ok_obj = next(
-      (
-          obj
-          for obj in objects
-          if isinstance(obj, dict)
-          and isinstance(obj.get("uri"), str)
-          and obj["uri"].endswith(f"/{_OK_FILENAME}")
-      ),
-      None,
-  )
+  ok_obj = _find_output(objects, _OK_FILENAME)
   if ok_obj is None:
     raise SmokeError(
         f"list_job_outputs did not contain {_OK_FILENAME}: {objects}"
@@ -1182,6 +1292,42 @@ def _verify_job1_outputs_and_logs(ctx: _RunContext, job1_id: str) -> None:
         f" {repr(content)[:_MAX_ERROR_SNIPPET]}"
     )
   ctx.record("read_output_text", f"content={content.strip()!r} (utf-8)")
+
+  if ctx.cfg.gpu:
+    gpu_obj = _find_output(objects, _GPU_FILENAME)
+    if gpu_obj is None:
+      raise SmokeError(
+          f"list_job_outputs did not contain {_GPU_FILENAME}: {objects}"
+      )
+    gpu_read = ctx.call_tool(
+        "read_output_text", {"job_id": job1_id, "uri": gpu_obj["uri"]}
+    )
+    if gpu_read.get("truncated") is not False:
+      raise SmokeError(
+          "read_output_text gpu.txt unexpectedly truncated:"
+          f" truncated={gpu_read.get('truncated')!r},"
+          f" size_bytes={gpu_read.get('size_bytes')!r}"
+      )
+    gpu_content = gpu_read.get("content")
+    if gpu_read.get("encoding") != "utf-8" or not isinstance(gpu_content, str):
+      raise SmokeError(
+          "read_output_text gpu.txt did not report an NVIDIA GPU:"
+          f" {repr(gpu_content)[:_MAX_ERROR_SNIPPET]}"
+      )
+    gpu_lines = [
+        line.strip() for line in gpu_content.splitlines() if line.strip()
+    ]
+    if not gpu_lines or not all("NVIDIA" in line.upper() for line in gpu_lines):
+      raise SmokeError(
+          "read_output_text gpu.txt did not report an NVIDIA GPU on every line:"
+          f" {_sanitize_snippet('; '.join(gpu_lines))!r}"
+      )
+    if expected_gpu_count is not None and len(gpu_lines) != expected_gpu_count:
+      raise SmokeError(
+          f"read_output_text gpu.txt reported {len(gpu_lines)} GPU(s), expected"
+          f" {expected_gpu_count}: {_sanitize_snippet('; '.join(gpu_lines))!r}"
+      )
+    ctx.record("gpu_nvidia_smi", _sanitize_snippet("; ".join(gpu_lines)))
 
   # 10. get_job_logs (retry briefly for Cloud Logging ingestion lag).
   logs_deadline = ctx.clock() + ctx.cfg.logs_timeout_seconds
@@ -1287,8 +1433,8 @@ def run_smoke_test(
     _run_health_and_auth_checks(ctx, denied_token=denied_token)
     effective_mode = _run_mcp_handshake_and_list_tools(ctx)
     ctx.report.mode = effective_mode
-    job1_id = _submit_and_await_job1(ctx, effective_mode)
-    _verify_job1_outputs_and_logs(ctx, job1_id)
+    job1_id, expected_gpu_count = _submit_and_await_job1(ctx, effective_mode)
+    _verify_job1_outputs_and_logs(ctx, job1_id, expected_gpu_count)
     _run_job2_cancel_flow(ctx, effective_mode)
 
     # 12. Stateless session close (DELETE /mcp).
@@ -1383,14 +1529,26 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
       "--machine-type",
       help=(
-          "Optional Compute Engine machine type (uses server default if unset)."
+          "Optional Compute Engine machine type (uses server default, or"
+          f" {_DEFAULT_GPU_MACHINE_TYPE} when --gpu is set)."
       ),
   )
   parser.add_argument(
       "--container-image",
       help=(
           "Optional container image to run instead of a host bash script"
-          " (required when ALLOW_SCRIPTS=false)."
+          " (required when ALLOW_SCRIPTS=false or --gpu is set)."
+      ),
+  )
+  parser.add_argument(
+      "--gpu",
+      action="store_true",
+      help=(
+          "Submit two 1-task on-demand GPU jobs (Job 1 runs nvidia-smi and"
+          " writes gpu.txt + ok.txt; Job 2 is cancelled). Defaults"
+          f" --machine-type to {_DEFAULT_GPU_MACHINE_TYPE} and --timeout to"
+          f" {int(_DEFAULT_GPU_JOB_TIMEOUT_SECONDS)}s; requires"
+          " --container-image."
       ),
   )
   parser.add_argument(
@@ -1402,8 +1560,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
   parser.add_argument(
       "--timeout",
       type=float,
-      default=600.0,
-      help="Seconds to wait for job 1 to reach SUCCEEDED (default: 600).",
+      default=None,
+      help=(
+          "Seconds to wait for job 1 to reach SUCCEEDED (default:"
+          f" {int(_DEFAULT_JOB_TIMEOUT_SECONDS)}, or"
+          f" {int(_DEFAULT_GPU_JOB_TIMEOUT_SECONDS)} with --gpu)."
+      ),
   )
   parser.add_argument(
       "--cancel-timeout",
@@ -1444,14 +1606,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         env_var=args.denied_token_env,
         label="denied token",
     )
+    job_timeout = (
+        args.timeout
+        if args.timeout is not None
+        else (
+            _DEFAULT_GPU_JOB_TIMEOUT_SECONDS
+            if args.gpu
+            else _DEFAULT_JOB_TIMEOUT_SECONDS
+        )
+    )
     cfg = SmokeConfig(
         url=args.url,
         output_uri=args.output_uri,
         mode=args.mode,
         machine_type=args.machine_type,
         container_image=args.container_image,
+        gpu=args.gpu,
         poll_interval_seconds=args.poll_interval,
-        job_timeout_seconds=args.timeout,
+        job_timeout_seconds=job_timeout,
         cancel_timeout_seconds=args.cancel_timeout,
         logs_timeout_seconds=args.logs_timeout,
         allow_http=args.allow_http,

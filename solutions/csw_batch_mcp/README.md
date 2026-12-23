@@ -65,6 +65,26 @@ Gemini Enterprise connector skill uploaded alongside the server, see
     shell-entrypoint containers cannot display full multi-line code inside the
     110-byte `Program` permission-card row. Job VMs default to no external IP
     (`ALLOW_EXTERNAL_IP=false`, `noExternalIpAddress: true`) and no Cloud NAT.
+4.  **Opt-in GPU jobs (off by default):** Administrators can allow specific
+    on-demand (`STANDARD`) accelerator-optimized shapes via `GPU_MACHINE_TYPES`
+    (`g2-standard-*` NVIDIA L4 and `a2-highgpu-*` NVIDIA A100 40GB; Spot GPUs,
+    H100, and TPUs are out of scope). Enabling GPUs requires both
+    `ALLOWED_IMAGE_PREFIXES` (container images only; host `script` jobs are
+    rejected on GPU shapes) and an explicit `GPU_VM_IMAGE` (`cos` for no-NAT
+    Container-Optimized OS, or `batch-debian` for non-privileged Batch Debian
+    with Cloud NAT or external IP), and enforces `MAX_GPU_TASKS` (default `4`),
+    `MAX_GPU_PARALLELISM` (default `2`), `MAX_RUN_SECONDS`, and optional
+    `MAX_GPU_COST_USD`. GPU jobs configure `installGpuDrivers`, `accelerators`,
+    `bootDisk` >= 100 GB, regional `allowedLocations`, and `--shm-size`, show
+    the GPU and boot disk in the existing `Machine` permission-card row, and map
+    Cloud Batch quota/stockout events to non-retrying agent hints. Under
+    `GPU_VM_IMAGE=cos`, Cloud Batch Agent runs GPU containers with
+    `--privileged` and overrides `ENTRYPOINT` (requiring a caller-supplied
+    executable `command`). Because CPU and GPU jobs share `JOB_SERVICE_ACCOUNT`,
+    buckets, and `ALLOWED_IMAGE_PREFIXES`, enabling GPUs widens the trust
+    boundary of the entire deployment: keep deployments holding untrusted or
+    regulated data GPU-disabled and isolate GPU workloads in a separate project,
+    buckets, and `JOB_SERVICE_ACCOUNT`.
 
 ## Confirmation Modes
 
@@ -92,12 +112,14 @@ keys or oversized payloads cannot displace or blank permission-card fields.
     `submit_batch_job`, and runs `cancel_batch_job` in one call. Because Gemini
     Enterprise's permission card shows only the first 8 arguments sorted by raw
     key, the capitalized `card_fields` keys sort first so the card displays the
-    input and output paths, task count, time limit, machine, Spot, program,
+    input and output paths, task count, time limit, machine (plus GPU model,
+    count, and boot disk size on GPU jobs), provisioning model, program,
     VM-time cost ceiling, and pilot estimate (including pilot mismatch/timeout
-    warnings). Every configured `MACHINE_TYPES` entry must have a known list
-    price at startup. Only safe when the Workspace admin sets the connector's
-    per-tool policy to **Ask** on `submit_batch_job` and `cancel_batch_job` (and
-    **Allow** on the read tools, including `preview_batch_job`).
+    warnings). Every configured `MACHINE_TYPES` and `GPU_MACHINE_TYPES` entry
+    must have a known list price at startup. Only safe when the Workspace admin
+    sets the connector's per-tool policy to **Ask** on `submit_batch_job` and
+    `cancel_batch_job` (and **Allow** on the read tools, including
+    `preview_batch_job`).
 
 Set `CONFIRMATION_KEY` via Secret Manager using at least 32 random bytes (for
 example `openssl rand -hex 32`; the server enforces a 16-character minimum) on
@@ -111,7 +133,8 @@ the same tokens.
 -   `tests/`: standard-library `unittest` suite per module (`python3 -m unittest
     discover -s tests -p '*_test.py'`).
 -   `tools/smoke_test.py`: standard-library end-to-end MCP smoke test for a
-    dedicated test deployment (submits two short billed Spot jobs).
+    dedicated test deployment (submits two short billed Spot CPU jobs, or two
+    on-demand GPU jobs with `--gpu`).
 -   `Dockerfile`: distroless Python 3 image for `gcloud run deploy --source=.`.
 -   [`docs/setup.md`](docs/setup.md): step-by-step customer deployment,
     connector setup, and verification guide.

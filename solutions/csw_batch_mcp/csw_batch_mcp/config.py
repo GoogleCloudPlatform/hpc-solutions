@@ -22,9 +22,91 @@ import math
 import os
 import re
 import secrets
+import types
 from typing import Any
 
 CONFIRMATION_KEY_MIN_LENGTH = 16
+PRICES_AS_OF = "2026-10"
+GPU_OUTSIDE_US_CENTRAL1_MULTIPLIER = 1.25
+# Conservative per-region multipliers relative to us-central1 GPU list prices
+# for regions whose Compute Engine GPU rates exceed 1.25x us-central1.
+GPU_REGION_MULTIPLIERS: Mapping[str, float] = types.MappingProxyType({
+    "us-central1": 1.0,
+    "asia-northeast1": 1.3,
+    "asia-northeast3": 1.3,
+    "europe-west6": 1.4,
+    "me-central2": 1.65,
+})
+GPU_MIN_BOOT_DISK_GB = 100
+GPU_MAX_BOOT_DISK_GB = 2000
+GPU_VM_IMAGES = frozenset({"cos", "batch-debian"})
+
+
+@dataclasses.dataclass(frozen=True)
+class GpuShape:
+  """Hardware profile for a supported accelerator-optimized machine type.
+
+  Attributes:
+    accelerator_type: Compute Engine / Cloud Batch accelerator type name (for
+      example `"nvidia-l4"` or `"nvidia-tesla-a100"`).
+    accelerator_count: Fixed number of GPUs attached to this machine type.
+    display_name: Short printable-ASCII GPU label for summaries and approval
+      cards (for example `"NVIDIA L4"` or `"NVIDIA A100 40GB"`).
+    cpu_milli: Cloud Batch task `computeResource.cpuMilli` allocation.
+    memory_mib: Cloud Batch task `computeResource.memoryMib` allocation.
+    shm_size_gb: Docker `--shm-size` allocation in GB for `/dev/shm`.
+  """
+
+  accelerator_type: str
+  accelerator_count: int
+  display_name: str
+  cpu_milli: int
+  memory_mib: int
+  shm_size_gb: int
+
+
+# Supported accelerator-optimized GPU shapes where the GPU is bundled with the
+# machine type: L4 (g2-standard-*) and A100 40GB (a2-highgpu-*).
+GPU_SHAPES: Mapping[str, GpuShape] = types.MappingProxyType({
+    "g2-standard-4": GpuShape("nvidia-l4", 1, "NVIDIA L4", 3500, 12288, 8),
+    "g2-standard-8": GpuShape("nvidia-l4", 1, "NVIDIA L4", 7500, 24576, 16),
+    "g2-standard-12": GpuShape("nvidia-l4", 1, "NVIDIA L4", 11500, 36864, 16),
+    "g2-standard-16": GpuShape("nvidia-l4", 1, "NVIDIA L4", 15500, 49152, 16),
+    "g2-standard-24": GpuShape("nvidia-l4", 2, "NVIDIA L4", 23500, 73728, 16),
+    "g2-standard-32": GpuShape("nvidia-l4", 1, "NVIDIA L4", 31500, 98304, 16),
+    "g2-standard-48": GpuShape("nvidia-l4", 4, "NVIDIA L4", 47500, 147456, 16),
+    "g2-standard-96": GpuShape("nvidia-l4", 8, "NVIDIA L4", 95500, 294912, 16),
+    "a2-highgpu-1g": GpuShape(
+        "nvidia-tesla-a100", 1, "NVIDIA A100 40GB", 11500, 77824, 16
+    ),
+    "a2-highgpu-2g": GpuShape(
+        "nvidia-tesla-a100", 2, "NVIDIA A100 40GB", 23500, 155648, 16
+    ),
+    "a2-highgpu-4g": GpuShape(
+        "nvidia-tesla-a100", 4, "NVIDIA A100 40GB", 47500, 311296, 16
+    ),
+    "a2-highgpu-8g": GpuShape(
+        "nvidia-tesla-a100", 8, "NVIDIA A100 40GB", 95500, 622592, 16
+    ),
+})
+
+# Compute Engine us-central1 on-demand (STANDARD) GPU VM list prices (machine +
+# attached GPUs, USD/VM-hour, as of 2026-10). Spot GPUs are not supported.
+# Reference: https://cloud.google.com/compute/gpus-pricing
+US_CENTRAL1_GPU_PRICES: Mapping[str, float] = types.MappingProxyType({
+    "g2-standard-4": 0.707,
+    "g2-standard-8": 0.854,
+    "g2-standard-12": 1.001,
+    "g2-standard-16": 1.147,
+    "g2-standard-24": 2.001,
+    "g2-standard-32": 1.735,
+    "g2-standard-48": 4.002,
+    "g2-standard-96": 8.003,
+    "a2-highgpu-1g": 3.673,
+    "a2-highgpu-2g": 7.347,
+    "a2-highgpu-4g": 14.694,
+    "a2-highgpu-8g": 29.387,
+})
 
 # Compute Engine us-central1 list prices (USD/VM-hour, as of 2026-10):
 # (spot, standard).
@@ -190,8 +272,18 @@ def _bool(
   return value == "true"
 
 
+def is_gpu_machine_type(machine_type: str) -> bool:
+  """Returns whether `machine_type` is a supported GPU machine shape."""
+  return machine_type in GPU_SHAPES
+
+
+def gpu_region_multiplier(region: str) -> float:
+  """Returns the conservative regional GPU list-price multiplier for `region`."""
+  return GPU_REGION_MULTIPLIERS.get(region, GPU_OUTSIDE_US_CENTRAL1_MULTIPLIER)
+
+
 def machine_hourly_rates(machine_type: str) -> tuple[float, float] | None:
-  """Returns `(spot_usd_hr, standard_usd_hr)` for `machine_type`, or `None`."""
+  """Returns `(spot_usd_hr, standard_usd_hr)` for CPU `machine_type`, or `None`."""
   exact = US_CENTRAL1_PRICES.get(machine_type)
   if exact is not None:
     return exact
@@ -206,6 +298,36 @@ def machine_hourly_rates(machine_type: str) -> tuple[float, float] | None:
       round(family_rates[0] * vcpus, 3),
       round(family_rates[1] * vcpus, 3),
   )
+
+
+def effective_hourly_rate(
+    machine_type: str, spot: bool, region: str = "us-central1"
+) -> float | None:
+  """Returns the USD/VM-hour rate used for cost ceilings, or `None`."""
+  gpu_rate = US_CENTRAL1_GPU_PRICES.get(machine_type)
+  if gpu_rate is not None:
+    if spot:
+      return None
+    return gpu_rate * gpu_region_multiplier(region)
+  prices = machine_hourly_rates(machine_type)
+  if prices is None:
+    return None
+  return prices[0 if spot else 1]
+
+
+def estimate_max_cost_usd(
+    machine_type: str,
+    spot: bool,
+    task_count: int,
+    run_seconds: int,
+    retries: int,
+    region: str = "us-central1",
+) -> float | None:
+  """Computes the worst-case VM-time cost ceiling in USD, or `None`."""
+  rate = effective_hourly_rate(machine_type, spot, region=region)
+  if rate is None:
+    return None
+  return round(task_count * (run_seconds / 3600.0) * rate * (1 + retries), 4)
 
 
 def reject_json_constant(constant: str) -> Any:
@@ -230,6 +352,23 @@ def _positive_int(
   number = int(value)
   if number <= 0:
     raise ValueError(f"{name} must be positive, got {number}")
+  return number
+
+
+_POSITIVE_FLOAT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+
+
+def _optional_positive_float(
+    getter: Callable[[str, str], str], name: str
+) -> float | None:
+  value = getter(name, "")
+  if not value:
+    return None
+  if not _POSITIVE_FLOAT_RE.fullmatch(value):
+    raise ValueError(f"{name} must be a positive number, got {value!r}")
+  number = parse_finite_float(value)
+  if number <= 0:
+    raise ValueError(f"{name} must be positive, got {value!r}")
   return number
 
 
@@ -309,6 +448,14 @@ class Config:
     confirmation_mode: `"chat"` (default) or `"platform"`.
     confirmation_key: Secret HMAC key bytes for confirmation tokens (redacted).
     confirmation_key_configured: Whether `CONFIRMATION_KEY` was explicitly set.
+    gpu_machine_types: Optional allowlisted GPU machine shapes (off by default).
+    max_gpu_tasks: Maximum tasks per GPU job (combined with `max_tasks`).
+    max_gpu_parallelism: Maximum concurrent tasks per GPU job (combined with
+      `max_parallelism`).
+    max_gpu_cost_usd: Optional per-job USD cost ceiling cap for GPU jobs, or
+      `None` when unset.
+    gpu_vm_image: VM image mode for GPU jobs (`"cos"` or `"batch-debian"`), or
+      `""` when `gpu_machine_types` is empty.
   """
 
   project: str
@@ -335,6 +482,26 @@ class Config:
   confirmation_mode: str
   confirmation_key: bytes = dataclasses.field(repr=False)
   confirmation_key_configured: bool
+  gpu_machine_types: tuple[str, ...] = ()
+  max_gpu_tasks: int = 4
+  max_gpu_parallelism: int = 2
+  max_gpu_cost_usd: float | None = None
+  gpu_vm_image: str = ""
+
+  @property
+  def all_machine_types(self) -> tuple[str, ...]:
+    """All allowed CPU and GPU machine types."""
+    return self.machine_types + self.gpu_machine_types
+
+  @property
+  def effective_max_gpu_tasks(self) -> int:
+    """Effective per-job task cap for GPU jobs."""
+    return min(self.max_tasks, self.max_gpu_tasks)
+
+  @property
+  def effective_max_gpu_parallelism(self) -> int:
+    """Effective per-job parallelism cap for GPU jobs."""
+    return min(self.max_parallelism, self.max_gpu_parallelism)
 
   @classmethod
   def from_env(cls, env: Mapping[str, str] | None = None) -> Config:
@@ -472,6 +639,40 @@ class Config:
             " machine type"
         )
 
+    gpu_machine_types = tuple(dict.fromkeys(_split(get("GPU_MACHINE_TYPES"))))
+    for gpu_type in gpu_machine_types:
+      if gpu_type not in GPU_SHAPES or gpu_type not in US_CENTRAL1_GPU_PRICES:
+        raise ValueError(
+            f"GPU_MACHINE_TYPES: {gpu_type!r} is not a supported GPU machine"
+            f" type (supported: {', '.join(GPU_SHAPES)})"
+        )
+    if gpu_machine_types and not allowed_image_prefixes:
+      raise ValueError(
+          "GPU_MACHINE_TYPES requires ALLOWED_IMAGE_PREFIXES to be set (GPU"
+          " jobs must run an allowlisted CUDA container image)"
+      )
+    max_gpu_tasks = _positive_int(get, "MAX_GPU_TASKS", 4)
+    max_gpu_parallelism = _positive_int(get, "MAX_GPU_PARALLELISM", 2)
+    max_gpu_cost_usd = _optional_positive_float(get, "MAX_GPU_COST_USD")
+    raw_gpu_vm_image = get("GPU_VM_IMAGE")
+    if raw_gpu_vm_image and raw_gpu_vm_image not in GPU_VM_IMAGES:
+      raise ValueError(
+          "GPU_VM_IMAGE must be 'cos' or 'batch-debian', got"
+          f" {raw_gpu_vm_image!r}"
+      )
+    if gpu_machine_types:
+      if not raw_gpu_vm_image:
+        raise ValueError(
+            "GPU_MACHINE_TYPES requires GPU_VM_IMAGE to be set explicitly"
+            " ('cos' for no-NAT Container-Optimized OS where Batch runs GPU"
+            " containers with --privileged and overrides ENTRYPOINT, or"
+            " 'batch-debian' for non-privileged Batch Debian requiring"
+            " internet egress or Cloud NAT)"
+        )
+      gpu_vm_image = raw_gpu_vm_image
+    else:
+      gpu_vm_image = ""
+
     allow_external_ip = _bool(get, "ALLOW_EXTERNAL_IP")
     network = get("BATCH_NETWORK")
     subnetwork = get("BATCH_SUBNETWORK")
@@ -502,11 +703,15 @@ class Config:
           " REQUIRE_CONFIRMATION or use CONFIRMATION_MODE=chat"
       )
     if confirmation_mode == "platform":
-      unpriced = [m for m in machine_types if machine_hourly_rates(m) is None]
+      unpriced = [
+          m
+          for m in (*machine_types, *gpu_machine_types)
+          if effective_hourly_rate(m, False, region=region) is None
+      ]
       if unpriced:
         raise ValueError(
-            "CONFIRMATION_MODE=platform requires every MACHINE_TYPES entry to"
-            f" have a list price; missing prices for {unpriced}"
+            "CONFIRMATION_MODE=platform requires every configured machine type"
+            f" to have a list price; missing prices for {unpriced}"
         )
     raw_key = get("CONFIRMATION_KEY")
     if raw_key:
@@ -549,4 +754,9 @@ class Config:
         confirmation_mode=confirmation_mode,
         confirmation_key=confirmation_key,
         confirmation_key_configured=confirmation_key_configured,
+        gpu_machine_types=gpu_machine_types,
+        max_gpu_tasks=max_gpu_tasks,
+        max_gpu_parallelism=max_gpu_parallelism,
+        max_gpu_cost_usd=max_gpu_cost_usd,
+        gpu_vm_image=gpu_vm_image,
     )
