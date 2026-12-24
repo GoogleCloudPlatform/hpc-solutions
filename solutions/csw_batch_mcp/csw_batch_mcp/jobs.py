@@ -68,6 +68,28 @@ _TIMESTAMP_RE = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
 _ERROR_STATUS_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_QUOTA_EVENT_RE = re.compile(
+    r"\b(?:CODE_GCE_QUOTA_EXCEEDED|(?:REGION_)?QUOTA[ _]EXCEEDED"
+    r"|LIMIT_EXCEEDED|RESOURCE_EXHAUSTED|inadequate quotas?"
+    r"|quota\s+'[^']+'\s+exceeded)\b",
+    re.IGNORECASE,
+)
+_CAPACITY_EVENT_RE = re.compile(
+    r"\b(?:(?:CODE_GCE_)?(?:(?:ZONE|REGION)_)?RESOURCE_POOL_EXHAUSTED"
+    r"(?:_WITH_DETAILS)?|OUT_OF_RESOURCES|STOCKOUT)\b",
+    re.IGNORECASE,
+)
+_ZONE_STOCKOUT_RE = re.compile(
+    r"\b(?:CODE_GCE_)?ZONE_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?\b",
+    re.IGNORECASE,
+)
+_REGION_STOCKOUT_RE = re.compile(
+    r"\b(?:CODE_GCE_)?REGION_RESOURCE_POOL_EXHAUSTED(?:_WITH_DETAILS)?\b",
+    re.IGNORECASE,
+)
+_TO_RUNNING_RE = re.compile(r"\bfrom \w+ to RUNNING\b")
+_TO_SCHEDULED_RE = re.compile(r"\bfrom \w+ to SCHEDULED\b")
+_CAPACITY_HINT_STATES = frozenset({"FAILED", "QUEUED", "SCHEDULED"})
 _ALLOWED_GOOGLE_HOSTS: dict[str, str] = {
     "batch.googleapis.com": "Cloud Batch",
     "storage.googleapis.com": "Cloud Storage",
@@ -76,12 +98,13 @@ _ALLOWED_GOOGLE_HOSTS: dict[str, str] = {
 
 
 class HttpToolError(config.ToolError):
-  """`ToolError` carrying the upstream HTTP status code."""
+  """`ToolError` carrying the upstream HTTP status code and RPC status."""
 
-  def __init__(self, status: int, message: str):
+  def __init__(self, status: int, message: str, err_status: str = ""):
     """Initializes an HTTP-backed tool error with its status code."""
     super().__init__(message)
     self.status = status
+    self.err_status = err_status
 
 
 def _validate_google_url(url: str) -> str:
@@ -149,7 +172,9 @@ def google_request(
     except (ValueError, KeyError, TypeError, RecursionError):
       pass
     suffix = f" ({err_status})" if err_status else ""
-    raise HttpToolError(code, f"{where} failed: HTTP {code}{suffix}") from None
+    raise HttpToolError(
+        code, f"{where} failed: HTTP {code}{suffix}", err_status=err_status
+    ) from None
   except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
     raise config.ToolError(
         f"{where} failed: {type(e).__name__}; try again"
@@ -435,7 +460,7 @@ def summarize_job(job: Mapping[str, Any]) -> dict[str, Any]:
   name = job.get("name")
   job_id = name.rsplit("/", 1)[-1] if isinstance(name, str) else ""
   labels = job.get("labels")
-  return {
+  summary: dict[str, Any] = {
       "job_id": job_id,
       "uid": job.get("uid"),
       "state": status.get("state"),
@@ -453,6 +478,156 @@ def summarize_job(job: Mapping[str, Any]) -> dict[str, Any]:
       "output_uri": env.get("OUTPUT_URI"),
       "recent_events": events,
   }
+  raw_accelerators = policy.get("accelerators")
+  if isinstance(raw_accelerators, list):
+    accelerators = [
+        {"type": acc.get("type"), "count": _safe_int(acc.get("count", 0))}
+        for acc in raw_accelerators
+        if isinstance(acc, dict) and acc.get("type")
+    ]
+    if accelerators:
+      summary["accelerators"] = accelerators
+  return summary
+
+
+def _is_regional_allocation(alloc: Mapping[str, Any]) -> bool:
+  """Returns whether `alloc` lets Cloud Batch fail over across zones."""
+  location = alloc.get("location")
+  if not isinstance(location, dict):
+    return False
+  allowed = location.get("allowedLocations")
+  if not isinstance(allowed, list):
+    return False
+  return any(
+      isinstance(loc, str) and loc.startswith("regions/") for loc in allowed
+  )
+
+
+def capacity_error_hint(
+    job: Mapping[str, Any], region: str, *, allow_cancel: bool = True
+) -> str | None:
+  """Maps Batch quota/stockout status events to an agent-facing hint, or `None`.
+
+  Inspects `status.statusEvents` only while `state` is `FAILED`, `QUEUED`, or
+  `SCHEDULED`, stopping at any task-failure event or transition `to RUNNING` so
+  container stderr snippets (such as CUDA OOM `RESOURCE_EXHAUSTED`) and stale
+  pre-run stockouts are never misreported as GCP quota or capacity failures.
+  For active regional jobs (`allowedLocations` containing `regions/...`),
+  single-zone stockouts (`ZONE_RESOURCE_POOL_EXHAUSTED` without a region-wide
+  exhaustion code) are ignored while `QUEUED` or `SCHEDULED` so Cloud Batch can
+  fail over to another zone in the same region.
+  """
+  status = job.get("status")
+  if not isinstance(status, dict):
+    return None
+  state = status.get("state")
+  if not isinstance(state, str) or state not in _CAPACITY_HINT_STATES:
+    return None
+  raw_events = status.get("statusEvents")
+  if not isinstance(raw_events, list):
+    return None
+  alloc = job.get("allocationPolicy")
+  alloc = alloc if isinstance(alloc, dict) else {}
+  raw_instances = alloc.get("instances")
+  instance = (
+      raw_instances[0]
+      if isinstance(raw_instances, list)
+      and raw_instances
+      and isinstance(raw_instances[0], dict)
+      else {}
+  )
+  policy = instance.get("policy")
+  policy = policy if isinstance(policy, dict) else {}
+  machine_type = policy.get("machineType")
+  target = (
+      f" for {machine_type}"
+      if isinstance(machine_type, str) and machine_type
+      else ""
+  )
+  raw_accelerators = policy.get("accelerators")
+  has_gpu = bool(
+      isinstance(raw_accelerators, list)
+      and any(isinstance(a, dict) and a.get("type") for a in raw_accelerators)
+  ) or (
+      isinstance(machine_type, str) and config.is_gpu_machine_type(machine_type)
+  )
+  reduce_hint = "parallelism or GPU count" if has_gpu else "parallelism"
+  is_active = state in ("QUEUED", "SCHEDULED")
+  is_regional = _is_regional_allocation(alloc)
+  dict_events = [e for e in raw_events if isinstance(e, dict)]
+  if dict_events and all(
+      valid_timestamp(e.get("eventTime")) for e in dict_events
+  ):
+    try:
+      dict_events.sort(
+          key=lambda e: datetime.datetime.fromisoformat(
+              re.sub(r"(\.\d{6})\d+", r"\1", str(e["eventTime"])).replace(
+                  "Z", "+00:00"
+              )
+          )
+      )
+    except ValueError:
+      pass
+  for event in reversed(dict_events):
+    event_type = str(event.get("type") or "")
+    description = str(event.get("description") or "")
+    if event_type == "RUNNING_EVENT":
+      continue
+    if (
+        "Job failed due to task failure" in description
+        or _TO_RUNNING_RE.search(description)
+        or (state != "QUEUED" and _TO_SCHEDULED_RE.search(description))
+    ):
+      break
+    text = f"{event_type} {description}"
+    if _CAPACITY_EVENT_RE.search(text):
+      if (
+          is_active
+          and is_regional
+          and _ZONE_STOCKOUT_RE.search(text)
+          and not _REGION_STOCKOUT_RE.search(text)
+      ):
+        continue
+      action_hint = (
+          f"reduce {reduce_hint}"
+          if has_gpu
+          else "change provisioning (for example Spot vs standard)"
+      )
+      if is_active:
+        cancel_clause = (
+            f", or cancel this job with cancel_batch_job and {action_hint}"
+            if allow_cancel
+            else ""
+        )
+        return (
+            f"No capacity currently available in {region}{target}. Cloud Batch"
+            " is still waiting for capacity; do not submit another job — ask"
+            f" the user whether to keep waiting, try later{cancel_clause}."
+        )
+      return (
+          f"No capacity currently available in {region}{target}. Do not retry"
+          " automatically; try again later or ask the user whether to"
+          f" {action_hint}."
+      )
+    if _QUOTA_EVENT_RE.search(text):
+      if is_active:
+        cancel_clause = (
+            ", or cancel this job with cancel_batch_job and reduce"
+            f" {reduce_hint}"
+            if allow_cancel
+            else ""
+        )
+        return (
+            f"Quota exceeded in {region}{target}. Cloud Batch cannot allocate"
+            " VMs until quota is available; do not submit another job — ask the"
+            f" administrator to request quota in {region}{cancel_clause}."
+        )
+      return (
+          f"Quota exceeded in {region}{target}. Do not retry automatically; ask"
+          f" the administrator to request quota in {region} or reduce"
+          f" {reduce_hint}."
+      )
+  return None
 
 
 def is_owned_by(job: Mapping[str, Any], user: str) -> bool:
@@ -562,7 +737,26 @@ def build_job(
   has_image = bool(image)
   if has_script == has_image:
     raise config.ToolError("give exactly one of script or container_image")
+
+  allowed_machines = cfg.all_machine_types
+  machine_type = args.get("machine_type", cfg.machine_types[0])
+  if not isinstance(machine_type, str) or machine_type not in allowed_machines:
+    raise config.ToolError(
+        f"machine_type must be one of {', '.join(allowed_machines)}"
+    )
+  gpu_shape = config.GPU_SHAPES.get(machine_type)
+  if gpu_shape is not None and cfg.gpu_vm_image not in config.GPU_VM_IMAGES:
+    raise config.ToolError(
+        "GPU_VM_IMAGE must be one of "
+        f"{', '.join(config.GPU_VM_IMAGES)} when GPU jobs are enabled"
+    )
+
   if has_script:
+    if gpu_shape is not None:
+      raise config.ToolError(
+          "GPU jobs require container_image (an allowlisted CUDA image), not"
+          " script"
+      )
     if not cfg.allow_scripts:
       raise config.ToolError(
           "script jobs are disabled on this server; pass container_image"
@@ -584,13 +778,39 @@ def build_job(
         )
     if args.get("command"):
       raise config.ToolError("command is only valid with container_image")
-  task_count = int_arg(args, "task_count", 1, 1, cfg.max_tasks)
+
+  boot_disk_gb: int | None = None
+  if args.get("boot_disk_gb") is not None:
+    if gpu_shape is None:
+      raise config.ToolError(
+          "boot_disk_gb is only supported for GPU machine types"
+      )
+    requested_boot_disk = int_arg(
+        args,
+        "boot_disk_gb",
+        config.GPU_MIN_BOOT_DISK_GB,
+        1,
+        config.GPU_MAX_BOOT_DISK_GB,
+    )
+    boot_disk_gb = max(config.GPU_MIN_BOOT_DISK_GB, requested_boot_disk)
+  elif gpu_shape is not None:
+    boot_disk_gb = config.GPU_MIN_BOOT_DISK_GB
+
+  max_tasks = (
+      cfg.effective_max_gpu_tasks if gpu_shape is not None else cfg.max_tasks
+  )
+  max_parallelism = (
+      cfg.effective_max_gpu_parallelism
+      if gpu_shape is not None
+      else cfg.max_parallelism
+  )
+  task_count = int_arg(args, "task_count", 1, 1, max_tasks)
   parallelism = int_arg(
       args,
       "parallelism",
-      min(task_count, cfg.max_parallelism),
+      min(task_count, max_parallelism),
       1,
-      cfg.max_parallelism,
+      max_parallelism,
   )
   run_seconds = int_arg(
       args,
@@ -600,14 +820,25 @@ def build_job(
       cfg.max_run_seconds,
   )
   retries = int_arg(args, "max_retry_count", 1, 0, 3)
-  machine_type = args.get("machine_type", cfg.machine_types[0])
-  if not isinstance(machine_type, str) or machine_type not in cfg.machine_types:
-    raise config.ToolError(
-        f"machine_type must be one of {', '.join(cfg.machine_types)}"
-    )
-  spot = args.get("spot", True)
+  spot = args.get("spot", gpu_shape is None)
   if not isinstance(spot, bool):
     raise config.ToolError("spot must be true or false")
+  if gpu_shape is not None and spot:
+    raise config.ToolError(
+        "Spot VMs are not supported for GPU machine types; omit spot or set"
+        " spot=false for standard (on-demand) GPU VMs"
+    )
+  if gpu_shape is not None and cfg.max_gpu_cost_usd is not None:
+    ceiling = config.estimate_max_cost_usd(
+        machine_type, spot, task_count, run_seconds, retries, region=cfg.region
+    )
+    if ceiling is None or ceiling > cfg.max_gpu_cost_usd + 1e-9:
+      ceiling_str = f"${ceiling:.4f}" if ceiling is not None else "unpriced"
+      raise config.ToolError(
+          f"estimated GPU job ceiling ({ceiling_str} USD) exceeds"
+          f" MAX_GPU_COST_USD (${cfg.max_gpu_cost_usd:.4f} USD); reduce"
+          " task_count, max_run_seconds, max_retry_count, or GPU size"
+      )
 
   out_bucket, out_prefix = config.parse_gcs_prefix(
       args.get("output_uri"), "output_uri"
@@ -687,6 +918,10 @@ def build_job(
           "container_image must be a full image reference such as"
           " us-docker.pkg.dev/p/r/img:tag"
       )
+    if gpu_shape is not None and not cfg.allowed_image_prefixes:
+      raise config.ToolError(
+          "GPU jobs require ALLOWED_IMAGE_PREFIXES to be configured"
+      )
     if cfg.allowed_image_prefixes and not any(
         image_has_prefix(image, p) for p in cfg.allowed_image_prefixes
     ):
@@ -711,6 +946,19 @@ def build_job(
           " UTF-8 strings (<= 4 KiB each) without combining marks or formatting"
           " characters"
       )
+    if gpu_shape is not None and cfg.gpu_vm_image == "cos":
+      if (
+          not command
+          or not command[0].strip()
+          or command[0] != command[0].strip()
+          or command[0].startswith("-")
+      ):
+        raise config.ToolError(
+            "GPU jobs on Container-Optimized OS (GPU_VM_IMAGE=cos) require a"
+            " non-empty command starting with an executable without leading or"
+            " trailing whitespace (for example ['/bin/bash', '-c', '...'], not"
+            " flag-only args)"
+        )
     container: dict[str, Any] = {
         "imageUri": image,
         "commands": command,
@@ -723,18 +971,45 @@ def build_job(
             for v in volumes
         ],
     }
+    if gpu_shape is not None:
+      # Cloud Batch Agent attaches GPUs automatically on both COS and
+      # batch-debian (and rejects `--gpus` under BYOSA security hardening).
+      # Raise `/dev/shm` above Docker's 64 MB default for PyTorch DataLoader
+      # workers and multi-GPU NCCL.
+      container["options"] = f"--shm-size={gpu_shape.shm_size_gb}g"
     runnable = {"container": container}
 
-  vcpus = int(machine_type.rsplit("-", 1)[1])
-  instance = {
+  instance: dict[str, Any] = {
       "machineType": machine_type,
       "provisioningModel": "SPOT" if spot else "STANDARD",
   }
+  instance_entry: dict[str, Any] = {"policy": instance}
+  if gpu_shape is not None:
+    assert boot_disk_gb is not None
+    instance["accelerators"] = [{
+        "type": gpu_shape.accelerator_type,
+        "count": str(gpu_shape.accelerator_count),
+    }]
+    boot_disk: dict[str, Any] = {
+        "image": "batch-cos" if cfg.gpu_vm_image == "cos" else "batch-debian",
+        "sizeGb": str(boot_disk_gb),
+    }
+    instance["bootDisk"] = boot_disk
+    instance_entry["installGpuDrivers"] = True
+    cpu_milli = gpu_shape.cpu_milli
+    memory_mib = gpu_shape.memory_mib
+  else:
+    vcpus = int(machine_type.rsplit("-", 1)[1])
+    cpu_milli = vcpus * 1000 - 500
+    memory_mib = vcpus * 3072
+
   allocation: dict[str, Any] = {
-      "instances": [{"policy": instance}],
+      "instances": [instance_entry],
       "serviceAccount": {"email": cfg.job_service_account},
       "labels": {"created-via": JOB_LABEL},
   }
+  if gpu_shape is not None:
+    allocation["location"] = {"allowedLocations": [f"regions/{cfg.region}"]}
   if cfg.network:
     interface: dict[str, Any] = {
         "network": cfg.network,
@@ -751,8 +1026,8 @@ def build_job(
           "taskSpec": {
               "runnables": [runnable],
               "computeResource": {
-                  "cpuMilli": str(vcpus * 1000 - 500),
-                  "memoryMib": str(vcpus * 3072),
+                  "cpuMilli": str(cpu_milli),
+                  "memoryMib": str(memory_mib),
               },
               "maxRunDuration": f"{run_seconds}s",
               "maxRetryCount": retries,

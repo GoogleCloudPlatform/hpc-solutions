@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import http.client
 import io
@@ -846,6 +847,775 @@ class BuildJobTest(unittest.TestCase):
           user,
           now=self._NOW,
       )
+
+  def test_cpu_job_spec_byte_for_byte_unchanged_with_gpu_support(self):
+    user = "u@corp.example"
+    u_hash = auth.user_audit_hash(user)
+    expected_out = f"gs://out-bkt/{u_hash}/o/cpu-reg/"
+    expected_cpu_job = {
+        "taskGroups": [{
+            "taskCount": "2",
+            "parallelism": "2",
+            "taskSpec": {
+                "runnables": [{
+                    "container": {
+                        "imageUri": "us-docker.pkg.dev/proj/r/img:v1",
+                        "commands": ["/bin/bash", "-c", "echo ok"],
+                        "volumes": ["/mnt/disks/output:/mnt/disks/output"],
+                    }
+                }],
+                "computeResource": {
+                    "cpuMilli": "3500",
+                    "memoryMib": "12288",
+                },
+                "maxRunDuration": "600s",
+                "maxRetryCount": 1,
+                "volumes": [{
+                    "gcs": {"remotePath": f"out-bkt/{u_hash}/o/cpu-reg/"},
+                    "mountPath": "/mnt/disks/output",
+                }],
+                "environment": {
+                    "variables": {
+                        "OUTPUT_DIR": "/mnt/disks/output",
+                        "OUTPUT_URI": expected_out,
+                        "BATCH_MCP_JOB_ID": "cpu-reg",
+                    }
+                },
+            },
+        }],
+        "allocationPolicy": {
+            "instances": [{
+                "policy": {
+                    "machineType": "e2-standard-4",
+                    "provisioningModel": "SPOT",
+                }
+            }],
+            "serviceAccount": {"email": "job@proj.iam.gserviceaccount.com"},
+            "labels": {"created-via": "hpc-mcp"},
+            "network": {
+                "networkInterfaces": [{
+                    "network": "projects/proj/global/networks/default",
+                    "subnetwork": (
+                        "projects/proj/regions/us-central1/subnetworks/default"
+                    ),
+                    "noExternalIpAddress": True,
+                }]
+            },
+        },
+        "labels": {
+            "created-via": "hpc-mcp",
+            "requested-by": jobs.user_label(user),
+        },
+        "logsPolicy": {"destination": "CLOUD_LOGGING"},
+    }
+    args = {
+        "container_image": "us-docker.pkg.dev/proj/r/img:v1",
+        "command": ["/bin/bash", "-c", "echo ok"],
+        "task_count": 2,
+        "machine_type": "e2-standard-4",
+        "max_run_seconds": 600,
+        "output_uri": "gs://out-bkt/o",
+        "job_id": "cpu-reg",
+    }
+    for cfg in (
+        _cfg(ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/"),
+        _cfg(
+            ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+            GPU_MACHINE_TYPES="g2-standard-4,g2-standard-24",
+            GPU_VM_IMAGE="cos",
+        ),
+    ):
+      job_id, built = jobs.build_job(cfg, args, user, now=self._NOW)
+      self.assertEqual(job_id, "cpu-reg")
+      self.assertEqual(built, expected_cpu_job)
+
+  def test_gpu_job_cos_and_debian_paths(self):
+    user = "u@corp.example"
+    img = "us-docker.pkg.dev/proj/cuda/pytorch:cu124"
+
+    # GPU_VM_IMAGE=cos sets bootDisk.image="batch-cos" (no --gpus all);
+    # g2-standard-4 sets --shm-size=8g, larger shapes 16g.
+    cos_cfg = _cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4,g2-standard-24,a2-highgpu-1g",
+        GPU_VM_IMAGE="cos",
+    )
+    _, job_1x = jobs.build_job(
+        cos_cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-l4-1",
+        },
+        user,
+        now=self._NOW,
+    )
+    inst_1x = job_1x["allocationPolicy"]["instances"][0]
+    self.assertTrue(inst_1x["installGpuDrivers"])
+    self.assertEqual(inst_1x["policy"]["provisioningModel"], "STANDARD")
+    self.assertEqual(
+        inst_1x["policy"]["accelerators"], [{"type": "nvidia-l4", "count": "1"}]
+    )
+    self.assertEqual(
+        inst_1x["policy"]["bootDisk"],
+        {"image": "batch-cos", "sizeGb": "100"},
+    )
+    self.assertEqual(
+        job_1x["allocationPolicy"]["location"],
+        {"allowedLocations": ["regions/us-central1"]},
+    )
+    self.assertEqual(
+        job_1x["taskGroups"][0]["taskSpec"]["computeResource"],
+        {"cpuMilli": "3500", "memoryMib": "12288"},
+    )
+    self.assertEqual(
+        job_1x["taskGroups"][0]["taskSpec"]["runnables"][0]["container"][
+            "options"
+        ],
+        "--shm-size=8g",
+    )
+
+    _, job_2x = jobs.build_job(
+        cos_cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "torchrun --nproc_per_node=2 t.py"],
+            "machine_type": "g2-standard-24",
+            "boot_disk_gb": 200,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-l4-2",
+        },
+        user,
+        now=self._NOW,
+    )
+    inst_2x = job_2x["allocationPolicy"]["instances"][0]
+    self.assertEqual(
+        inst_2x["policy"]["accelerators"], [{"type": "nvidia-l4", "count": "2"}]
+    )
+    self.assertEqual(
+        inst_2x["policy"]["bootDisk"],
+        {"image": "batch-cos", "sizeGb": "200"},
+    )
+    self.assertEqual(
+        job_2x["taskGroups"][0]["taskSpec"]["computeResource"],
+        {"cpuMilli": "23500", "memoryMib": "73728"},
+    )
+    self.assertEqual(
+        job_2x["taskGroups"][0]["taskSpec"]["runnables"][0]["container"][
+            "options"
+        ],
+        "--shm-size=16g",
+    )
+
+    # Requested boot_disk_gb below 100 is clamped up to 100 GB.
+    _, job_a100 = jobs.build_job(
+        cos_cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "a2-highgpu-1g",
+            "boot_disk_gb": 50,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-a100-1",
+        },
+        user,
+        now=self._NOW,
+    )
+    inst_a100 = job_a100["allocationPolicy"]["instances"][0]
+    self.assertEqual(
+        inst_a100["policy"]["accelerators"],
+        [{"type": "nvidia-tesla-a100", "count": "1"}],
+    )
+    self.assertEqual(
+        inst_a100["policy"]["bootDisk"],
+        {"image": "batch-cos", "sizeGb": "100"},
+    )
+    self.assertEqual(
+        job_a100["taskGroups"][0]["taskSpec"]["computeResource"],
+        {"cpuMilli": "11500", "memoryMib": "77824"},
+    )
+
+    # GPU_VM_IMAGE=batch-debian selects batch-debian (works with or without
+    # external IP, e.g. Cloud NAT) and passes only --shm-size (Cloud Batch
+    # Agent attaches GPUs automatically and rejects --gpus under BYOSA).
+    deb_cfg = _cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-8,g2-standard-24",
+        GPU_VM_IMAGE="batch-debian",
+    )
+    _, deb_1x = jobs.build_job(
+        deb_cfg,
+        {
+            "container_image": img,
+            "machine_type": "g2-standard-8",
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "deb-1x",
+        },
+        user,
+        now=self._NOW,
+    )
+    self.assertEqual(
+        deb_1x["allocationPolicy"]["instances"][0]["policy"]["bootDisk"],
+        {"image": "batch-debian", "sizeGb": "100"},
+    )
+    self.assertEqual(
+        deb_1x["taskGroups"][0]["taskSpec"]["runnables"][0]["container"][
+            "options"
+        ],
+        "--shm-size=16g",
+    )
+    _, deb_2x = jobs.build_job(
+        deb_cfg,
+        {
+            "container_image": img,
+            "machine_type": "g2-standard-24",
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "deb-2x",
+        },
+        user,
+        now=self._NOW,
+    )
+    self.assertEqual(
+        deb_2x["taskGroups"][0]["taskSpec"]["runnables"][0]["container"][
+            "options"
+        ],
+        "--shm-size=16g",
+    )
+
+  def test_gpu_limits_and_validations(self):
+    user = "u@corp.example"
+    img = "us-docker.pkg.dev/proj/cuda/pytorch:cu124"
+    cfg = _cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        ALLOW_SCRIPTS="true",
+        GPU_MACHINE_TYPES="g2-standard-4,g2-standard-24",
+        GPU_VM_IMAGE="cos",
+        MAX_GPU_TASKS="4",
+        MAX_GPU_PARALLELISM="2",
+        MAX_GPU_COST_USD="5.00",
+    )
+    # Default parallelism for 4-task GPU job clamps to MAX_GPU_PARALLELISM (2).
+    _, gpu_4 = jobs.build_job(
+        cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "task_count": 4,
+            "max_run_seconds": 600,
+            "max_retry_count": 0,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-4",
+        },
+        user,
+        now=self._NOW,
+    )
+    self.assertEqual(gpu_4["taskGroups"][0]["taskCount"], "4")
+    self.assertEqual(gpu_4["taskGroups"][0]["parallelism"], "2")
+
+    # Script jobs are rejected on GPU shapes even when ALLOW_SCRIPTS=true.
+    with self.assertRaises(config.ToolError) as script_err:
+      jobs.build_job(
+          cfg,
+          {
+              "script": "nvidia-smi",
+              "machine_type": "g2-standard-4",
+              "output_uri": "gs://out-bkt/gpu",
+          },
+          user,
+          now=self._NOW,
+      )
+    self.assertIn("container_image", str(script_err.exception))
+
+    # Defense-in-depth: direct Config without ALLOWED_IMAGE_PREFIXES still
+    # refuses GPU jobs.
+    cfg_no_prefix = dataclasses.replace(cfg, allowed_image_prefixes=())
+    with self.assertRaises(config.ToolError) as prefix_err:
+      jobs.build_job(
+          cfg_no_prefix,
+          {
+              "container_image": img,
+              "command": ["/bin/bash", "-c", "nvidia-smi"],
+              "machine_type": "g2-standard-4",
+              "output_uri": "gs://out-bkt/gpu",
+          },
+          user,
+          now=self._NOW,
+      )
+    self.assertIn("ALLOWED_IMAGE_PREFIXES", str(prefix_err.exception))
+
+    # Sub-cent MAX_GPU_COST_USD violation shows 4 decimals so amounts stay
+    # distinct (0.707 * (600/3600) = 0.1178 > 0.1175; both round to $0.12).
+    tight_cost_cfg = _cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="cos",
+        MAX_GPU_COST_USD="0.1175",
+    )
+    with self.assertRaises(config.ToolError) as cap_err:
+      jobs.build_job(
+          tight_cost_cfg,
+          {
+              "container_image": img,
+              "command": ["/bin/bash", "-c", "nvidia-smi"],
+              "machine_type": "g2-standard-4",
+              "max_run_seconds": 600,
+              "max_retry_count": 0,
+              "output_uri": "gs://out-bkt/gpu",
+          },
+          user,
+          now=self._NOW,
+      )
+    self.assertIn("$0.1178 USD", str(cap_err.exception))
+    self.assertIn("$0.1175 USD", str(cap_err.exception))
+
+    # Spot GPUs are rejected in v1 (on-demand STANDARD only).
+    with self.assertRaises(config.ToolError) as spot_err:
+      jobs.build_job(
+          cfg,
+          {
+              "container_image": img,
+              "command": ["/bin/bash", "-c", "nvidia-smi"],
+              "machine_type": "g2-standard-4",
+              "spot": True,
+              "output_uri": "gs://out-bkt/gpu",
+          },
+          user,
+          now=self._NOW,
+      )
+    self.assertIn("Spot VMs are not supported for GPU", str(spot_err.exception))
+
+    # boot_disk_gb, COS GPU command, task/parallelism/cost caps validation.
+    for bad in (
+        {
+            "container_image": img,
+            "machine_type": "e2-standard-2",
+            "boot_disk_gb": 100,
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "boot_disk_gb": 2001,
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "boot_disk_gb": True,
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "task_count": 5,
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "task_count": 3,
+            "parallelism": 3,
+            "output_uri": "gs://out-bkt/o",
+        },
+        # COS GPU jobs reject empty, blank, padded-whitespace, or flag-only
+        # command[0].
+        {
+            "container_image": img,
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["  ", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": [" /bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["/bin/bash ", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/o",
+        },
+        {
+            "container_image": img,
+            "command": ["--epochs", "1"],
+            "machine_type": "g2-standard-4",
+            "output_uri": "gs://out-bkt/o",
+        },
+        # Exceeds MAX_GPU_COST_USD=5.00: 4 * 1h * $2.001 * 2 attempts = $16.01.
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-24",
+            "task_count": 4,
+            "max_run_seconds": 3600,
+            "max_retry_count": 1,
+            "output_uri": "gs://out-bkt/o",
+        },
+    ):
+      with self.subTest(bad=bad), self.assertRaises(config.ToolError):
+        jobs.build_job(cfg, bad, user, now=self._NOW)
+
+    # Defense-in-depth: directly constructed Config with unset or invalid
+    # gpu_vm_image fails closed on GPU jobs rather than skipping the COS guard
+    # or falling through to an implicit bootDisk image.
+    for bad_image in ("", "unknown"):
+      bad_cfg = dataclasses.replace(cfg, gpu_vm_image=bad_image)
+      with (
+          self.subTest(gpu_vm_image=bad_image),
+          self.assertRaises(config.ToolError) as err,
+      ):
+        jobs.build_job(
+            bad_cfg,
+            {
+                "container_image": img,
+                "command": ["/bin/bash", "-c", "nvidia-smi"],
+                "machine_type": "g2-standard-4",
+                "output_uri": "gs://out-bkt/o",
+            },
+            user,
+            now=self._NOW,
+        )
+      self.assertIn("GPU_VM_IMAGE", str(err.exception))
+
+  def test_summarize_accelerators_and_capacity_error_hint(self):
+    gpu_job = {
+        "name": "projects/proj/locations/us-central1/jobs/gpu-1",
+        "allocationPolicy": {
+            "instances": [{
+                "policy": {
+                    "machineType": "g2-standard-24",
+                    "provisioningModel": "SPOT",
+                    "accelerators": [{"type": "nvidia-l4", "count": "2"}],
+                }
+            }]
+        },
+        "status": {
+            "state": "FAILED",
+            "statusEvents": [
+                {
+                    "type": "STATUS_CHANGED",
+                    "description": "Job state is set from QUEUED to SCHEDULED",
+                },
+                {
+                    "type": "RESOURCE_EXHAUSTED",
+                    "description": (
+                        "GCE scale-up blocked: CODE_GCE_QUOTA_EXCEEDED"
+                    ),
+                },
+            ],
+        },
+    }
+    summary = jobs.summarize_job(gpu_job)
+    self.assertEqual(
+        summary["accelerators"], [{"type": "nvidia-l4", "count": 2}]
+    )
+    quota_hint = jobs.capacity_error_hint(gpu_job, "us-central1")
+    self.assertIsNotNone(quota_hint)
+    assert quota_hint is not None
+    self.assertIn("Quota exceeded", quota_hint)
+    self.assertIn("us-central1", quota_hint)
+    self.assertIn("g2-standard-24", quota_hint)
+    self.assertIn("GPU count", quota_hint)
+    self.assertIn("Do not retry", quota_hint)
+
+    # CPU job quota hint does not mention GPU count.
+    cpu_quota_job = {
+        "name": "projects/proj/locations/us-central1/jobs/cpu-q1",
+        "allocationPolicy": {
+            "instances": [{"policy": {"machineType": "e2-standard-4"}}]
+        },
+        "status": {
+            "state": "QUEUED",
+            "statusEvents": [{
+                "description": (
+                    "Job is queued due to inadequate quotas in us-central1"
+                )
+            }],
+        },
+    }
+    cpu_hint = jobs.capacity_error_hint(cpu_quota_job, "us-central1")
+    self.assertIsNotNone(cpu_hint)
+    assert cpu_hint is not None
+    self.assertIn("Quota exceeded", cpu_hint)
+    self.assertIn("cancel_batch_job", cpu_hint)
+    self.assertNotIn("GPU count", cpu_hint)
+
+    # Active regional GPU job ignores single-zone stockouts so Cloud Batch can
+    # fail over across zones, while region-wide stockouts and FAILED jobs still
+    # surface capacity error hints.
+    regional_zone_stockout = {
+        "name": "projects/proj/locations/us-central1/jobs/gpu-reg-zone",
+        "allocationPolicy": {
+            "location": {"allowedLocations": ["regions/us-central1"]},
+            "instances": [{"policy": {"machineType": "g2-standard-4"}}],
+        },
+        "status": {
+            "state": "SCHEDULED",
+            "statusEvents": [{
+                "description": (
+                    "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-b"
+                )
+            }],
+        },
+    }
+    self.assertIsNone(
+        jobs.capacity_error_hint(regional_zone_stockout, "us-central1")
+    )
+
+    # Once Cloud Batch gives up (FAILED), single-zone stockout surfaces the
+    # FAILED GPU capacity hint (without cancel_batch_job).
+    regional_zone_stockout["status"]["state"] = "FAILED"
+    failed_gpu_stockout_hint = jobs.capacity_error_hint(
+        regional_zone_stockout, "us-central1"
+    )
+    self.assertIsNotNone(failed_gpu_stockout_hint)
+    assert failed_gpu_stockout_hint is not None
+    self.assertIn("No capacity", failed_gpu_stockout_hint)
+    self.assertIn("Do not retry automatically", failed_gpu_stockout_hint)
+    self.assertIn("reduce parallelism or GPU count", failed_gpu_stockout_hint)
+    self.assertNotIn("cancel_batch_job", failed_gpu_stockout_hint)
+
+    # Region-wide stockout while SCHEDULED on a regional job DOES trigger an
+    # active capacity hint (and omits cancel_batch_job when allow_cancel=False).
+    regional_wide_stockout = {
+        "name": "projects/proj/locations/us-central1/jobs/gpu-reg-wide",
+        "allocationPolicy": {
+            "location": {"allowedLocations": ["regions/us-central1"]},
+            "instances": [{"policy": {"machineType": "g2-standard-4"}}],
+        },
+        "status": {
+            "state": "SCHEDULED",
+            "statusEvents": [{
+                "description": (
+                    "CODE_GCE_REGION_RESOURCE_POOL_EXHAUSTED in us-central1"
+                )
+            }],
+        },
+    }
+    reg_hint = jobs.capacity_error_hint(regional_wide_stockout, "us-central1")
+    self.assertIsNotNone(reg_hint)
+    assert reg_hint is not None
+    self.assertIn("No capacity", reg_hint)
+    self.assertIn("cancel_batch_job", reg_hint)
+    ro_hint = jobs.capacity_error_hint(
+        regional_wide_stockout, "us-central1", allow_cancel=False
+    )
+    self.assertIsNotNone(ro_hint)
+    assert ro_hint is not None
+    self.assertNotIn("cancel_batch_job", ro_hint)
+
+    # CPU job stockout recommends changing provisioning (Spot vs standard)
+    # rather than reducing GPU count.
+    cpu_stockout_job = {
+        "name": "projects/proj/locations/us-central1/jobs/cpu-s1",
+        "allocationPolicy": {
+            "instances": [{"policy": {"machineType": "e2-standard-4"}}]
+        },
+        "status": {
+            "state": "FAILED",
+            "statusEvents": [{
+                "description": (
+                    "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+                )
+            }],
+        },
+    }
+    cpu_cap_hint = jobs.capacity_error_hint(cpu_stockout_job, "us-central1")
+    self.assertIsNotNone(cpu_cap_hint)
+    assert cpu_cap_hint is not None
+    self.assertIn("No capacity", cpu_cap_hint)
+    self.assertIn("Spot vs standard", cpu_cap_hint)
+    self.assertNotIn("GPU count", cpu_cap_hint)
+
+    # Missing or malformed allocationPolicy / instances / policy / machineType
+    # still yields a well-formed hint without crashing or referencing a bogus
+    # machine type.
+    for case_name, alloc_policy in (
+        ("missing allocationPolicy", None),
+        ("non-dict allocationPolicy", "bad"),
+        ("empty instances list", {"instances": []}),
+        ("non-dict instance element", {"instances": ["bad"]}),
+        ("non-dict policy", {"instances": [{"policy": "bad"}]}),
+        ("empty machineType", {"instances": [{"policy": {"machineType": ""}}]}),
+    ):
+      with self.subTest(malformed=case_name):
+        malformed_job: dict[str, Any] = {
+            "name": "projects/proj/locations/us-central1/jobs/m1",
+            "status": {
+                "state": "FAILED",
+                "statusEvents": [{"description": "CODE_GCE_QUOTA_EXCEEDED"}],
+            },
+        }
+        if alloc_policy is not None:
+          malformed_job["allocationPolicy"] = alloc_policy
+        hint = jobs.capacity_error_hint(malformed_job, "us-central1")
+        self.assertIsNotNone(hint)
+        assert hint is not None
+        self.assertIn("Quota exceeded in us-central1.", hint)
+        self.assertNotIn(" for ", hint)
+
+    # Succeeded jobs emit no error hint even if earlier stockout events existed.
+    regional_wide_stockout["status"]["state"] = "SUCCEEDED"
+    self.assertIsNone(
+        jobs.capacity_error_hint(regional_wide_stockout, "us-central1")
+    )
+
+    # Each stop/skip condition is tested independently so none can mask another.
+    for case_name, state, events in (
+        (
+            "task failure stderr OOM",
+            "FAILED",
+            [{
+                "type": "STATUS_CHANGED",
+                "description": (
+                    "Job failed due to task failure. The stderr snippet is:"
+                    " RESOURCE_EXHAUSTED: out of GPU memory"
+                ),
+            }],
+        ),
+        (
+            "running event OOM",
+            "FAILED",
+            [{
+                "type": "RUNNING_EVENT",
+                "description": "RESOURCE_EXHAUSTED: OOM allocating tensor",
+            }],
+        ),
+        (
+            "pre-run stockout before to RUNNING",
+            "FAILED",
+            [
+                {
+                    "type": "STATUS_CHANGED",
+                    "description": (
+                        "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+                    ),
+                },
+                {
+                    "type": "STATUS_CHANGED",
+                    "description": "Job state is set from SCHEDULED to RUNNING",
+                },
+                {
+                    "type": "STATUS_CHANGED",
+                    "description": "Job state is set from RUNNING to FAILED",
+                },
+            ],
+        ),
+        (
+            "rescheduled after earlier stockout",
+            "SCHEDULED",
+            [
+                {
+                    "eventTime": "2026-12-23T10:00:00Z",
+                    "type": "STATUS_CHANGED",
+                    "description": (
+                        "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+                    ),
+                },
+                {
+                    "eventTime": "2026-12-23T10:05:00Z",
+                    "type": "STATUS_CHANGED",
+                    "description": "Job state is set from QUEUED to SCHEDULED",
+                },
+            ],
+        ),
+        (
+            "failed for another reason after rescheduling",
+            "FAILED",
+            [
+                {
+                    "eventTime": "2026-12-23T10:00:00Z",
+                    "type": "STATUS_CHANGED",
+                    "description": (
+                        "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+                    ),
+                },
+                {
+                    "eventTime": "2026-12-23T10:05:00Z",
+                    "type": "STATUS_CHANGED",
+                    "description": "Job state is set from QUEUED to SCHEDULED",
+                },
+                {
+                    "eventTime": "2026-12-23T10:06:00Z",
+                    "type": "STATUS_CHANGED",
+                    "description": "Failed due to PERMISSION_DENIED",
+                },
+            ],
+        ),
+    ):
+      with self.subTest(case=case_name):
+        job = {
+            "name": "projects/proj/locations/us-central1/jobs/gpu-neg",
+            "allocationPolicy": {
+                "instances": [{"policy": {"machineType": "g2-standard-24"}}]
+            },
+            "status": {"state": state, "statusEvents": events},
+        }
+        self.assertIsNone(jobs.capacity_error_hint(job, "us-central1"))
+
+    # Refreshed VM stockout with newer nanosecond eventTime and RESOURCE_EXHAUSTED
+    # type is classified as capacity stockout (not quota), even if stored earlier
+    # in the statusEvents array than `from QUEUED to SCHEDULED`.
+    refreshed_stockout = {
+        "name": "projects/proj/locations/us-central1/jobs/gpu-refreshed",
+        "allocationPolicy": {
+            "instances": [{"policy": {"machineType": "g2-standard-4"}}]
+        },
+        "status": {
+            "state": "SCHEDULED",
+            "statusEvents": [
+                {
+                    "eventTime": "2026-12-23T10:05:00.123456789Z",
+                    "type": "RESOURCE_EXHAUSTED",
+                    "description": (
+                        "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED in us-central1-a"
+                    ),
+                },
+                {
+                    "eventTime": "2026-12-23T10:00:00.000000001Z",
+                    "description": "Job state is set from QUEUED to SCHEDULED",
+                },
+            ],
+        },
+    }
+    refreshed_hint = jobs.capacity_error_hint(refreshed_stockout, "us-central1")
+    self.assertIsNotNone(refreshed_hint)
+    assert refreshed_hint is not None
+    self.assertIn("No capacity", refreshed_hint)
+    self.assertNotIn("Quota exceeded", refreshed_hint)
+
+    # Invalid calendar timestamp falls back to raw order without crashing.
+    bad_ts_job = {
+        "name": "projects/proj/locations/us-central1/jobs/gpu-badts",
+        "allocationPolicy": {
+            "instances": [{"policy": {"machineType": "g2-standard-4"}}]
+        },
+        "status": {
+            "state": "FAILED",
+            "statusEvents": [{
+                "eventTime": "2026-99-99T00:00:00Z",
+                "description": "CODE_GCE_QUOTA_EXCEEDED",
+            }],
+        },
+    }
+    bad_ts_hint = jobs.capacity_error_hint(bad_ts_job, "us-central1")
+    self.assertIsNotNone(bad_ts_hint)
+    assert bad_ts_hint is not None
+    self.assertIn("Quota exceeded", bad_ts_hint)
 
 
 if __name__ == "__main__":

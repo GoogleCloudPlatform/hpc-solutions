@@ -147,10 +147,12 @@ each other's replicates.
 -   **Write locally first:** Write working files and outputs to `/tmp/work`,
     then copy finished files to `$OUT` at the end of the task. That keeps GCS
     FUSE writes clean and prevents a retried task from leaving partial files.
--   **Boot disk is 30 GB:** Batch's default boot disk leaves roughly 25 GB free
-    in `/tmp` (less after pulling a large container image). Clean up temporary
-    files inside loops when processing many items, and check `df -h` in the
-    pilot if working files exceed a few gigabytes.
+-   **Boot disk is 30 GB on CPU shapes (100–2,000 GB on GPU shapes):** Batch's
+    default CPU boot disk leaves roughly 25 GB free in `/tmp` (less after
+    pulling a large container image; GPU jobs start at 100 GB via
+    `boot_disk_gb`). Clean up temporary files inside loops when processing many
+    items, and check `df -h` in the pilot if working files exceed a few
+    gigabytes.
 -   **Copy large single inputs locally only if they fit:** Reading small or
     sequential files directly from `$INPUT_DIR` via GCS FUSE is fine; for
     random-access binary inputs under ~10 GB, copy them to `/tmp/work` first.

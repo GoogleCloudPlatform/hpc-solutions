@@ -68,13 +68,27 @@ def tool_get(
   """Returns a status summary for one Cloud Batch job owned by `user`."""
   _check_args_size(args)
   _reject_unknown_args(args, frozenset({"job_id"}), "get_batch_job")
-  return jobs.attach_next_step(
-      jobs.summarize_job(
-          jobs.owned_job(
-              cfg, token, user, args.get("job_id"), deadline=deadline
-          )
-      )
+  job = jobs.owned_job(cfg, token, user, args.get("job_id"), deadline=deadline)
+  summary = jobs.attach_next_step(jobs.summarize_job(job))
+  hint = jobs.capacity_error_hint(
+      job, cfg.region, allow_cancel=not cfg.read_only_tools
   )
+  if hint:
+    summary["error_hint"] = hint
+    if summary.get("state") in ("QUEUED", "SCHEDULED"):
+      if cfg.read_only_tools:
+        summary["next_step"] = (
+            "Job is blocked on quota or capacity (see error_hint). Stop"
+            " polling and report error_hint to the user."
+        )
+      else:
+        summary["next_step"] = (
+            "Job is blocked on quota or capacity (see error_hint). Stop"
+            " polling, report error_hint to the user, do not submit a"
+            " duplicate job, and offer to cancel this job with"
+            " cancel_batch_job."
+        )
+  return summary
 
 
 def tool_list(
@@ -710,6 +724,12 @@ def tool_submit(
       raise config.ToolError(
           f"job_id {job_id!r} already exists; choose another job_id"
       ) from None
+    if e.status == 429 or e.err_status == "RESOURCE_EXHAUSTED":
+      raise config.ToolError(
+          f"Quota or capacity exhausted in {cfg.region} (HTTP {e.status}). Do"
+          " not retry automatically; ask the administrator to request quota in"
+          f" {cfg.region} or try again later."
+      ) from None
     raise
   summary = jobs.summarize_job(created)
   summary["note"] = "Job created; once SUCCEEDED, call list_job_outputs."
@@ -783,6 +803,31 @@ def _submit_job_properties(cfg: config.Config) -> dict[str, Any]:
         _STR,
         description="Bash script each task runs. Give this or container_image.",
     )
+  if cfg.gpu_machine_types:
+    task_desc = (
+        f"Number of tasks (1-{cfg.max_tasks}; GPU jobs:"
+        f" 1-{cfg.effective_max_gpu_tasks})."
+    )
+    par_desc = (
+        f"Tasks running at once (1-{cfg.max_parallelism}; GPU jobs:"
+        f" 1-{cfg.effective_max_gpu_parallelism}). Default: min(task_count,"
+        " cap)."
+    )
+    machine_desc = (
+        f"VM type. CPU: {', '.join(cfg.machine_types)}. GPU (container_image"
+        f" required): {', '.join(cfg.gpu_machine_types)}. Default"
+        f" {cfg.machine_types[0]}."
+    )
+  else:
+    task_desc = f"Number of tasks (1-{cfg.max_tasks})."
+    par_desc = (
+        f"Tasks running at once (1-{cfg.max_parallelism}). Default:"
+        f" min(task_count, {cfg.max_parallelism})."
+    )
+    machine_desc = (
+        f"VM type, one of {', '.join(cfg.machine_types)} (default"
+        f" {cfg.machine_types[0]})."
+    )
   props.update({
       "container_image": dict(
           _STR,
@@ -795,30 +840,28 @@ def _submit_job_properties(cfg: config.Config) -> dict[str, Any]:
       "command": {
           "type": "array",
           "items": _STR,
-          "description": "Container command and arguments.",
+          "description": (
+              "Container command and arguments. For GPU jobs on"
+              " Container-Optimized OS (GPU_VM_IMAGE=cos), must be non-empty"
+              " and start with an executable (for example ['/bin/bash', '-c',"
+              " '...'])."
+              if cfg.gpu_machine_types and cfg.gpu_vm_image == "cos"
+              else "Container command and arguments."
+          ),
       },
-      "task_count": dict(
-          _INT, description=f"Number of tasks (1-{cfg.max_tasks})."
-      ),
-      "parallelism": dict(
-          _INT,
-          description=(
-              f"Tasks running at once (1-{cfg.max_parallelism}). Default:"
-              f" min(task_count, {cfg.max_parallelism})."
-          ),
-      ),
-      "machine_type": dict(
-          _STR,
-          description=(
-              f"VM type, one of {', '.join(cfg.machine_types)} (default"
-              f" {cfg.machine_types[0]})."
-          ),
-      ),
+      "task_count": dict(_INT, description=task_desc),
+      "parallelism": dict(_INT, description=par_desc),
+      "machine_type": dict(_STR, description=machine_desc),
       "spot": dict(
           _BOOL,
           description=(
-              "Use Spot VMs (default true; cheaper, may be preempted and"
-              " retried)."
+              "Use Spot VMs (CPU default true; GPU jobs are standard/on-demand"
+              " only and reject spot=true)."
+              if cfg.gpu_machine_types
+              else (
+                  "Use Spot VMs (default true; cheaper, may be preempted and"
+                  " retried)."
+              )
           ),
       ),
       "max_run_seconds": dict(
@@ -853,6 +896,17 @@ def _submit_job_properties(cfg: config.Config) -> dict[str, Any]:
           ),
       ),
   })
+  if cfg.gpu_machine_types:
+    props["boot_disk_gb"] = dict(
+        _INT,
+        description=(
+            "Optional boot disk size in GB for GPU jobs"
+            f" ({config.GPU_MIN_BOOT_DISK_GB}-{config.GPU_MAX_BOOT_DISK_GB},"
+            f" values below {config.GPU_MIN_BOOT_DISK_GB} are raised to"
+            f" {config.GPU_MIN_BOOT_DISK_GB}, default"
+            f" {config.GPU_MIN_BOOT_DISK_GB})."
+        ),
+    )
   if cfg.require_confirmation:
     props["pilot_job_id"] = dict(
         _STR,
@@ -871,13 +925,19 @@ def _submit_task_env_doc(cfg: config.Config) -> str:
       if cfg.allow_scripts
       else "Runs task_count copies of an allowlisted container."
   )
+  gpu_cap = (
+      f" GPU jobs are capped at a ${cfg.max_gpu_cost_usd:.2f} USD VM-time cost"
+      " ceiling (excludes driver/image setup time and disks)."
+      if cfg.gpu_machine_types and cfg.max_gpu_cost_usd is not None
+      else ""
+  )
   return (
       f"{lead} Each task gets BATCH_TASK_INDEX (0-based) and BATCH_TASK_COUNT,"
       " INPUT_DIR (read-only mount of input_uri) and OUTPUT_DIR (writable mount"
       " under the allowed output root at"
       " <allowed_output_prefix><user_hash>/<subpath>/<job_id>/). Write results"
       f" under $OUTPUT_DIR, one file of at most {_CONNECTOR_READ_LIMIT_MIB} MiB"
-      " each so the Cloud Storage connector can fetch them."
+      f" each so the Cloud Storage connector can fetch them.{gpu_cap}"
   )
 
 

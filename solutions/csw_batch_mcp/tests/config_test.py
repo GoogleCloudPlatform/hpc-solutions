@@ -383,6 +383,162 @@ class ConfigTest(unittest.TestCase):
     )
     self.assertIsNone(config.machine_hourly_rates("c3-standard-4"))
 
+  def test_gpu_config_defaults_and_allowlist(self):
+    # Off by default.
+    default_cfg = self._cfg()
+    self.assertEqual(default_cfg.gpu_machine_types, ())
+    self.assertEqual(default_cfg.all_machine_types, default_cfg.machine_types)
+    self.assertEqual(default_cfg.max_gpu_tasks, 4)
+    self.assertEqual(default_cfg.max_gpu_parallelism, 2)
+    self.assertEqual(default_cfg.effective_max_gpu_tasks, 4)
+    self.assertEqual(default_cfg.effective_max_gpu_parallelism, 2)
+    self.assertIsNone(default_cfg.max_gpu_cost_usd)
+
+    # Every GPU shape has an on-demand price and vice versa, covering G2 and A2
+    # only.
+    self.assertEqual(set(config.GPU_SHAPES), set(config.US_CENTRAL1_GPU_PRICES))
+    for name, shape in config.GPU_SHAPES.items():
+      self.assertTrue(
+          name.startswith(("g2-standard-", "a2-highgpu-")),
+          f"unexpected GPU shape {name}",
+      )
+      self.assertTrue(config.is_gpu_machine_type(name))
+      rate = config.effective_hourly_rate(name, False, "us-central1")
+      self.assertIsNotNone(rate)
+      assert rate is not None
+      self.assertGreater(rate, 0)
+      self.assertIsNone(config.effective_hourly_rate(name, True, "us-central1"))
+      self.assertGreater(shape.cpu_milli, 0)
+      self.assertGreater(shape.memory_mib, 0)
+      self.assertGreater(shape.shm_size_gb, 0)
+
+    # Valid GPU config with ALLOWED_IMAGE_PREFIXES and GPU_VM_IMAGE, deduped.
+    gpu_cfg = self._cfg(
+        ALLOWED_IMAGE_PREFIXES=(
+            "us-docker.pkg.dev/deeplearning-platform-release/"
+        ),
+        GPU_MACHINE_TYPES=(
+            " g2-standard-4 , g2-standard-24 , a2-highgpu-1g , g2-standard-4 "
+        ),
+        GPU_VM_IMAGE="cos",
+        MAX_GPU_TASKS="6",
+        MAX_GPU_PARALLELISM="3",
+        MAX_GPU_COST_USD="25.50",
+        CONFIRMATION_MODE="platform",
+    )
+    self.assertEqual(
+        gpu_cfg.gpu_machine_types,
+        ("g2-standard-4", "g2-standard-24", "a2-highgpu-1g"),
+    )
+    self.assertEqual(gpu_cfg.gpu_vm_image, "cos")
+    self.assertEqual(
+        gpu_cfg.all_machine_types,
+        gpu_cfg.machine_types + gpu_cfg.gpu_machine_types,
+    )
+    self.assertEqual(gpu_cfg.max_gpu_tasks, 6)
+    self.assertEqual(gpu_cfg.max_gpu_parallelism, 3)
+    self.assertEqual(gpu_cfg.max_gpu_cost_usd, 25.5)
+
+    # batch-debian is also valid with ALLOW_EXTERNAL_IP=false (e.g. Cloud NAT).
+    nat_debian_cfg = self._cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="batch-debian",
+    )
+    self.assertEqual(nat_debian_cfg.gpu_vm_image, "batch-debian")
+    self.assertFalse(nat_debian_cfg.allow_external_ip)
+
+    # Effective GPU caps are bounded by global MAX_TASKS / MAX_PARALLELISM.
+    tight_cfg = self._cfg(
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="cos",
+        MAX_TASKS="2",
+        MAX_PARALLELISM="1",
+        MAX_GPU_TASKS="8",
+        MAX_GPU_PARALLELISM="4",
+    )
+    self.assertEqual(tight_cfg.effective_max_gpu_tasks, 2)
+    self.assertEqual(tight_cfg.effective_max_gpu_parallelism, 1)
+
+    # Regional pricing multipliers apply to GPU shapes outside us-central1,
+    # with higher overrides for expensive regions.
+    self.assertEqual(
+        config.effective_hourly_rate("g2-standard-8", False, "us-central1"),
+        0.854,
+    )
+    self.assertAlmostEqual(
+        config.effective_hourly_rate("g2-standard-8", False, "europe-west4"),
+        0.854 * config.GPU_OUTSIDE_US_CENTRAL1_MULTIPLIER,
+    )
+    self.assertAlmostEqual(
+        config.effective_hourly_rate("g2-standard-8", False, "asia-northeast1"),
+        0.854 * 1.3,
+    )
+    self.assertAlmostEqual(
+        config.effective_hourly_rate("g2-standard-8", False, "europe-west6"),
+        0.854 * 1.4,
+    )
+    self.assertAlmostEqual(
+        config.effective_hourly_rate("g2-standard-8", False, "me-central2"),
+        0.854 * 1.65,
+    )
+    self.assertEqual(
+        config.effective_hourly_rate("e2-standard-4", True, "europe-west4"),
+        0.080,
+    )
+
+  def test_gpu_config_fails_closed(self):
+    base_gpu = {
+        "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/proj/",
+        "GPU_MACHINE_TYPES": "g2-standard-4",
+        "GPU_VM_IMAGE": "cos",
+    }
+    for name, overrides in (
+        (
+            "gpu without allowed image prefixes",
+            {"GPU_MACHINE_TYPES": "g2-standard-4", "GPU_VM_IMAGE": "cos"},
+        ),
+        (
+            "gpu without explicit gpu_vm_image",
+            {
+                "ALLOWED_IMAGE_PREFIXES": "us-docker.pkg.dev/proj/",
+                "GPU_MACHINE_TYPES": "g2-standard-4",
+            },
+        ),
+        (
+            "invalid gpu_vm_image",
+            {**base_gpu, "GPU_VM_IMAGE": "ubuntu"},
+        ),
+        (
+            "invalid gpu_vm_image even when gpu disabled",
+            {"GPU_VM_IMAGE": "ubuntu"},
+        ),
+        (
+            "h100 a3 unsupported",
+            {**base_gpu, "GPU_MACHINE_TYPES": "a3-highgpu-8g"},
+        ),
+        (
+            "n1 t4 unsupported",
+            {**base_gpu, "GPU_MACHINE_TYPES": "n1-standard-8"},
+        ),
+        (
+            "cpu shape in gpu allowlist",
+            {**base_gpu, "GPU_MACHINE_TYPES": "e2-standard-4"},
+        ),
+        ("zero max gpu tasks", {**base_gpu, "MAX_GPU_TASKS": "0"}),
+        ("empty max gpu tasks", {**base_gpu, "MAX_GPU_TASKS": ""}),
+        ("zero max gpu parallelism", {**base_gpu, "MAX_GPU_PARALLELISM": "0"}),
+        ("zero max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "0"}),
+        ("negative max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "-5"}),
+        ("nan max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "nan"}),
+        ("inf max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "inf"}),
+        ("non-numeric max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "lots"}),
+        ("sci notation max gpu cost", {**base_gpu, "MAX_GPU_COST_USD": "1e3"}),
+    ):
+      with self.subTest(name), self.assertRaises(ValueError):
+        self._cfg(**overrides)
+
 
 if __name__ == "__main__":
   unittest.main()

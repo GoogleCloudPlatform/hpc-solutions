@@ -892,6 +892,184 @@ class CostAndPilotEstimateTest(unittest.TestCase):
         )
     )
 
+  def test_gpu_summary_card_and_regional_pricing(self):
+    img = "us-docker.pkg.dev/proj/cuda/pytorch:cu124"
+    cfg = _cfg(
+        CONFIRMATION_MODE="platform",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-8,g2-standard-24,a2-highgpu-1g",
+        GPU_VM_IMAGE="cos",
+    )
+    job_id, job = jobs.build_job(
+        cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-8",
+            "spot": False,
+            "max_run_seconds": 1800,
+            "max_retry_count": 1,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-card-1",
+        },
+        _USER,
+        now=_NOW,
+    )
+    summary = confirm.submit_confirmation_summary(cfg, job_id, job)
+    self.assertEqual(
+        summary["gpu"],
+        {"type": "nvidia-l4", "count": 1, "display_name": "NVIDIA L4"},
+    )
+    self.assertEqual(summary["boot_disk_gb"], 100)
+    # 1 task * 0.5 h * $0.854/hr * 2 attempts = $0.854
+    self.assertEqual(summary["estimated_max_cost_usd"], 0.854)
+    self.assertIn(config.PRICES_AS_OF, summary["cost_note"])
+
+    card = confirm.build_card_fields(summary)
+    self.assertEqual(tuple(sorted(card.keys())), confirm.CARD_FIELD_KEYS)
+    self.assertEqual(len(card), 8)
+    self.assertEqual(
+        card["Machine"],
+        "g2-standard-8 + 1x NVIDIA L4, 100GB disk, standard VMs",
+    )
+    self.assertIn("$0.85 VM-time ceiling (list price,", card["MaxCost"])
+    for key, val in card.items():
+      self.assertLessEqual(len(val.encode("utf-8")), 110, key)
+      self.assertTrue(all(" " <= ch <= "~" for ch in val), key)
+
+    # Multi-GPU, custom boot disk, and non-us-central1 regional factor (1.25x).
+    eu_cfg = _cfg(
+        BATCH_REGION="europe-west4",
+        BATCH_SUBNETWORK=(
+            "projects/proj/regions/europe-west4/subnetworks/default"
+        ),
+        CONFIRMATION_MODE="platform",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-24,a2-highgpu-1g",
+        GPU_VM_IMAGE="cos",
+    )
+    _, eu_job = jobs.build_job(
+        eu_cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "torchrun --nproc_per_node=2 t.py"],
+            "machine_type": "g2-standard-24",
+            "boot_disk_gb": 200,
+            "max_run_seconds": 3600,
+            "max_retry_count": 0,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-eu-1",
+        },
+        _USER,
+        now=_NOW,
+    )
+    eu_sum = confirm.submit_confirmation_summary(eu_cfg, "gpu-eu-1", eu_job)
+    # $2.001 * 1.25 = $2.50125
+    self.assertAlmostEqual(
+        eu_sum["estimated_max_cost_usd"], round(2.001 * 1.25, 4), places=4
+    )
+    self.assertIn("1.25 regional factor for europe-west4", eu_sum["cost_note"])
+    eu_card = confirm.build_card_fields(eu_sum)
+    self.assertEqual(
+        eu_card["Machine"],
+        "g2-standard-24 + 2x NVIDIA L4, 200GB disk, standard VMs",
+    )
+    self.assertIn("~1.25x us-central1 list price", eu_card["MaxCost"])
+
+    # High-cost region override (me-central2 -> 1.65x).
+    me_cfg = _cfg(
+        BATCH_REGION="me-central2",
+        BATCH_SUBNETWORK=(
+            "projects/proj/regions/me-central2/subnetworks/default"
+        ),
+        CONFIRMATION_MODE="platform",
+        ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+        GPU_MACHINE_TYPES="g2-standard-4",
+        GPU_VM_IMAGE="cos",
+    )
+    _, me_job = jobs.build_job(
+        me_cfg,
+        {
+            "container_image": img,
+            "command": ["/bin/bash", "-c", "nvidia-smi"],
+            "machine_type": "g2-standard-4",
+            "max_run_seconds": 3600,
+            "max_retry_count": 0,
+            "output_uri": "gs://out-bkt/gpu",
+            "job_id": "gpu-me-1",
+        },
+        _USER,
+        now=_NOW,
+    )
+    me_sum = confirm.submit_confirmation_summary(me_cfg, "gpu-me-1", me_job)
+    self.assertAlmostEqual(
+        me_sum["estimated_max_cost_usd"], round(0.707 * 1.65, 4), places=4
+    )
+    self.assertIn("1.65 regional factor for me-central2", me_sum["cost_note"])
+    self.assertIn(
+        "~1.65x us-central1 list price",
+        confirm.build_card_fields(me_sum)["MaxCost"],
+    )
+
+    # GPU pilot estimate applies the regional factor too.
+    pilot_job = {
+        "name": "projects/proj/locations/europe-west4/jobs/gpu-p1",
+        "status": {"state": "SUCCEEDED", "runDuration": "360s"},
+        "taskGroups": [{"taskCount": "1", "parallelism": "1"}],
+        "allocationPolicy": {
+            "instances": [{
+                "policy": {
+                    "machineType": "g2-standard-24",
+                    "provisioningModel": "STANDARD",
+                }
+            }]
+        },
+    }
+    confirm.apply_pilot_estimate(eu_cfg, eu_sum, "gpu-p1", pilot_job)
+    self.assertAlmostEqual(
+        eu_sum["estimated_cost_usd"], round(0.1 * 2.001 * 1.25, 4), places=4
+    )
+    self.assertIn(
+        "1.25 regional factor for europe-west4", eu_sum["estimate_note"]
+    )
+
+    # Confirmation token invalidates if MAX_GPU_PARALLELISM or GPU_VM_IMAGE
+    # changes.
+    now_epoch = _NOW.timestamp()
+    gpu_args = {
+        "container_image": img,
+        "machine_type": "g2-standard-8",
+        "output_uri": "gs://out-bkt/gpu",
+    }
+    tok = confirm.make_confirmation_token(
+        cfg, "submit_batch_job", _USER, gpu_args, now=now_epoch
+    )
+    for other_cfg in (
+        _cfg(
+            CONFIRMATION_MODE="platform",
+            ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+            GPU_MACHINE_TYPES="g2-standard-8,g2-standard-24,a2-highgpu-1g",
+            GPU_VM_IMAGE="cos",
+            MAX_GPU_PARALLELISM="1",
+        ),
+        _cfg(
+            CONFIRMATION_MODE="platform",
+            ALLOWED_IMAGE_PREFIXES="us-docker.pkg.dev/proj/",
+            GPU_MACHINE_TYPES="g2-standard-8,g2-standard-24,a2-highgpu-1g",
+            GPU_VM_IMAGE="batch-debian",
+        ),
+    ):
+      self.assertFalse(
+          confirm.verify_confirmation_token(
+              other_cfg,
+              "submit_batch_job",
+              _USER,
+              gpu_args,
+              tok,
+              now=now_epoch + 1,
+          )
+      )
+
 
 if __name__ == "__main__":
   unittest.main()

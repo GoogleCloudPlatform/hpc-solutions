@@ -755,6 +755,24 @@ def build_app(env: Mapping[str, str]) -> McpApp:
       len(cfg.allowed_domains),
       len(cfg.allowed_groups),
   )
+  if cfg.gpu_machine_types:
+    logging.info(
+        "GPU machine types enabled: %s (gpu_vm_image=%s, max_gpu_tasks=%d,"
+        " max_gpu_parallelism=%d, max_gpu_cost_usd=%s)",
+        ",".join(cfg.gpu_machine_types),
+        cfg.gpu_vm_image,
+        cfg.effective_max_gpu_tasks,
+        cfg.effective_max_gpu_parallelism,
+        f"{cfg.max_gpu_cost_usd:.2f}"
+        if cfg.max_gpu_cost_usd is not None
+        else "unset",
+    )
+    if cfg.gpu_vm_image == "cos":
+      logging.warning(
+          "GPU_VM_IMAGE=cos enabled: Cloud Batch runs Container-Optimized OS"
+          " GPU containers with --privileged and overrides ENTRYPOINT; restrict"
+          " GPU deployments to mutually trusted cohorts and trusted inputs"
+      )
   if not cfg.allowed_image_prefixes:
     logging.warning(
         "ALLOWED_IMAGE_PREFIXES is empty: jobs may pull any container image"

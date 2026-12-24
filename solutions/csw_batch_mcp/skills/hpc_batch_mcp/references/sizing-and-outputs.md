@@ -6,20 +6,22 @@ polling, debugging failures, and reading outputs.
 ## Server defaults and caps
 
 Server defaults (an administrator may override `MAX_TASKS`, `MAX_PARALLELISM`,
-`MAX_RUN_SECONDS`, and `MACHINE_TYPES`; the `submit_batch_job` schema shows this
-deployment's actual caps and allowed machine types in the argument
+`MAX_RUN_SECONDS`, `MACHINE_TYPES`, `GPU_MACHINE_TYPES`, `MAX_GPU_TASKS`,
+`MAX_GPU_PARALLELISM`, and `MAX_GPU_COST_USD`; the `submit_batch_job` schema
+shows this deployment's actual caps and allowed machine types in the argument
 descriptions, and validation errors repeat them):
 
 | Parameter | Default | Server range / default cap |
 | --- | --- | --- |
-| `task_count` | `1` | `1` – `64` (`MAX_TASKS`) |
-| `parallelism` | `min(task_count, 16)` | `1` – `16` (`MAX_PARALLELISM`) |
-| `machine_type` | First in `MACHINE_TYPES` (default `e2-standard-2`) | Standard x86 shapes only (`e2`, `n2`, `n2d`, `c2d`, `c3`, `c3d`, `n4` `-standard-<vCPUs>`) |
-| `spot` | `true` | `true` (Spot) or `false` (Standard / on-demand) |
+| `task_count` | `1` | `1` – `64` (`MAX_TASKS`); GPU jobs: `1` – `4` (`MAX_GPU_TASKS`) |
+| `parallelism` | `min(task_count, cap)` | `1` – `16` (`MAX_PARALLELISM`); GPU jobs: `1` – `2` (`MAX_GPU_PARALLELISM`) |
+| `machine_type` | First in `MACHINE_TYPES` (default `e2-standard-2`) | Standard x86 CPU shapes (`e2`, `n2`, `n2d`, `c2d`, `c3`, `c3d`, `n4` `-standard-<vCPUs>`), plus opt-in `g2-standard-*` / `a2-highgpu-*` GPU shapes when `GPU_MACHINE_TYPES` is set |
+| `spot` | `true` (CPU) / `false` (GPU) | CPU: `true` (Spot) or `false` (Standard); GPU: standard/on-demand only (`spot: true` is rejected) |
+| `boot_disk_gb` | `100` (GPU only) | Exposed only when `GPU_MACHINE_TYPES` is set; GPU jobs `100` – `2000` (values below `100` are raised to `100`; rejected on CPU shapes) |
 | `max_run_seconds` | `min(1800, MAX_RUN_SECONDS)` | `60` – `3600` (`MAX_RUN_SECONDS`) |
 | `max_retry_count` | `1` | `0` – `3` |
-| `script` | — | Must fit inside the 44 KiB total serialized-argument cap; mutually exclusive with `container_image`; absent when the admin set `ALLOW_SCRIPTS=false` |
-| `command` | `[]` | List of at most 64 strings of at most 4 KiB each; used with `container_image` |
+| `script` | — | Must fit inside the 44 KiB total serialized-argument cap; mutually exclusive with `container_image`; absent when `ALLOW_SCRIPTS=false`, always rejected on GPU shapes |
+| `command` | `[]` | List of at most 64 strings of at most 4 KiB each; used with `container_image` (on `GPU_VM_IMAGE=cos` GPU jobs, must be non-empty and start with an executable without leading/trailing whitespace) |
 
 In every confirmation mode, the whole serialized submit request (job arguments,
 token, and any card fields) must stay under 44 KiB, so keep inline scripts well
@@ -30,18 +32,22 @@ SHA-256 digest inline with `sha256sum -c` before running it from `$INPUT_DIR` so
 the approval card's `Program` digest binds the staged file against modification
 between approval and execution.
 
-Resource allocation per VM: the server requests `cpuMilli = vCPUs * 1000 - 500`
-and `memoryMib = vCPUs * 3072` (~3 GiB usable RAM per vCPU, so one task runs
-per VM: ~6 GiB on 2 vCPUs, ~12 GiB on 4 vCPUs, ~24 GiB on 8 vCPUs). Boot disk
-is Batch's default 30 GB.
+Resource allocation per VM: for CPU shapes the server requests
+`cpuMilli = vCPUs * 1000 - 500` and `memoryMib = vCPUs * 3072` (~3 GiB usable
+RAM per vCPU, so one task runs per VM: ~6 GiB on 2 vCPUs, ~12 GiB on 4 vCPUs,
+~24 GiB on 8 vCPUs) with Batch's default 30 GB boot disk. For GPU shapes the
+server derives `cpuMilli` and `memoryMib` from its built-in GPU shape table,
+sets `boot_disk_gb` to at least 100 GB, and sets `--shm-size=8g` on
+`g2-standard-4` and `--shm-size=16g` on larger GPU shapes.
 
-## Built-in prices (`us-central1`, USD/VM-hour)
+## Built-in prices (`us-central1`, USD/VM-hour, as of 2026-10)
 
 List prices built into the server (used for `estimated_max_cost_usd` and pilot
-estimates; outside `us-central1` the server flags them as a `us-central1`
-approximation). Other `-standard-N` sizes in the `e2`, `n2`, `n2d` and `c2d`
-families are priced per vCPU; `c3`, `c3d` and `n4` have no built-in price, so
-platform-mode deployments can't enable them:
+estimates; for CPU shapes outside `us-central1`, the server flags them as a
+`us-central1` approximation, while GPU shapes apply the regional factor below).
+Other `-standard-N` sizes in the `e2`, `n2`, `n2d` and `c2d` families are priced
+per vCPU; `c3`, `c3d` and `n4` have no built-in price, so platform-mode
+deployments can't enable them:
 
 | Machine | vCPUs | Task RAM | Spot | Standard |
 | --- | --- | --- | --- | --- |
@@ -69,6 +75,28 @@ Choose `e2-standard-2` for light I/O or short scripts, `e2-standard-4` or
 scales across threads or needs more memory. Use `spot: false` when a task runs
 close to the 1-hour cap without checkpointing or if the pilot was preempted.
 
+### GPU shapes (opt-in via `GPU_MACHINE_TYPES`, on-demand only)
+
+On-demand (standard) `us-central1` USD/VM-hour list prices (machine + attached
+GPUs, as of 2026-10). Outside `us-central1`, the server applies a conservative
+regional factor (`1.25x` default; `1.3x` in `asia-northeast1`/`3`, `1.4x` in
+`europe-west6`, `1.65x` in `me-central2`):
+
+| Machine | GPU | Task CPU / RAM | Standard (on-demand) |
+| --- | --- | --- | --- |
+| `g2-standard-4` | 1x NVIDIA L4 | 3.5 vCPU / 12 GiB | $0.707 |
+| `g2-standard-8` | 1x NVIDIA L4 | 7.5 vCPU / 24 GiB | $0.854 |
+| `g2-standard-12` | 1x NVIDIA L4 | 11.5 vCPU / 36 GiB | $1.001 |
+| `g2-standard-16` | 1x NVIDIA L4 | 15.5 vCPU / 48 GiB | $1.147 |
+| `g2-standard-24` | 2x NVIDIA L4 | 23.5 vCPU / 72 GiB | $2.001 |
+| `g2-standard-32` | 1x NVIDIA L4 | 31.5 vCPU / 96 GiB | $1.735 |
+| `g2-standard-48` | 4x NVIDIA L4 | 47.5 vCPU / 144 GiB | $4.002 |
+| `g2-standard-96` | 8x NVIDIA L4 | 95.5 vCPU / 288 GiB | $8.003 |
+| `a2-highgpu-1g` | 1x NVIDIA A100 40GB | 11.5 vCPU / 76 GiB | $3.673 |
+| `a2-highgpu-2g` | 2x NVIDIA A100 40GB | 23.5 vCPU / 152 GiB | $7.347 |
+| `a2-highgpu-4g` | 4x NVIDIA A100 40GB | 47.5 vCPU / 304 GiB | $14.694 |
+| `a2-highgpu-8g` | 8x NVIDIA A100 40GB | 95.5 vCPU / 608 GiB | $29.387 |
+
 ## Cost ceiling and pilot-based estimates
 
 The server computes up to two cost figures in `summary`:
@@ -89,8 +117,9 @@ The server computes up to two cost figures in `summary`:
         and main job; otherwise `summary.warnings` warns that runtime or retries
         may differ, or the scaled estimate will be wrong.
     -   Size `max_run_seconds` to roughly `2x`–`3x` the measured per-task
-        runtime (at least 300 s to cover VM boot and image pull), within the
-        server cap.
+        runtime (keep at least 300 s as a practical floor; note Cloud Batch
+        enforces `max_run_seconds` on task execution time rather than VM boot
+        and GPU driver setup), within the server cap.
     -   If `pilot_job_id` is not `SUCCEEDED` or has no valid `runDuration`,
         `summary.pilot.usable` is `false` (the `Estimate` card field reads
         `none (pilot ... not usable)`) — do not proceed with an unmeasured
@@ -104,16 +133,23 @@ The server computes up to two cost figures in `summary`:
 -   **Polling:** `submit_batch_job` and `get_batch_job` return `next_step` while
     state is non-terminal (`QUEUED`, `SCHEDULED`, `RUNNING`,
     `CANCELLATION_IN_PROGRESS`). Keep polling `get_batch_job` every 15–30 s
-    until `SUCCEEDED`, `FAILED`, `CANCELLED`, or `DELETION_IN_PROGRESS`.
+    until `SUCCEEDED`, `FAILED`, `CANCELLED`, or `DELETION_IN_PROGRESS` — unless
+    `get_batch_job` returns `error_hint` and `next_step` tells you to stop
+    polling on a quota or capacity block. On a quota/capacity block, do **not** retry automatically
+    or submit a duplicate job; report `error_hint` to the user/admin and offer
+    to cancel the blocked job with `cancel_batch_job`.
 -   **On `FAILED`:**
-    1.  Inspect `recent_events` and `task_states` from `get_batch_job`.
+    1.  Inspect `error_hint`, `recent_events`, and `task_states` from
+        `get_batch_job`. If `error_hint` reports quota exceeded or no capacity,
+        do not retry automatically.
     2.  Call `get_job_logs` with `{"job_id": "...", "errors_only": true}` first,
         then without `errors_only` (and with `task_index` for a failed task,
         `limit` up to 200).
     3.  `get_job_logs` reads `batch_task_logs` (task stdout/stderr) only, not
         `batch_agent_logs`. If `entries` is empty, check `recent_events`:
         startup failures without task logs usually mean an unreachable container
-        registry (no NAT), a disallowed/missing image, or a bucket mount error.
+        registry (no NAT), a disallowed/missing image, a GPU driver-install
+        failure, or a bucket mount error.
     4.  Report the root cause and propose a fix. Get fresh approval for any new
         job. Stop after 3 failed attempts for the same cause and report all
         errors tried.

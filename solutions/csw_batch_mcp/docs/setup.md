@@ -368,6 +368,116 @@ end-user access.
 | `ALLOW_SCRIPTS` | Optional | Defaults to `true` when `ALLOWED_IMAGE_PREFIXES` is empty, and `false` when `ALLOWED_IMAGE_PREFIXES` is set. High-risk on untrusted-data workloads because full multi-line scripts exceed the 110-byte `Program` card preview (see Section 2). |
 | `REQUIRE_CONFIRMATION`, `READ_ONLY_TOOLS` | Optional | `REQUIRE_CONFIRMATION` defaults to `true` (required in `platform` mode). Setting `READ_ONLY_TOOLS=true` hides job-submission and cancellation tools (`preview_batch_job`, `submit_batch_job`, `cancel_batch_job`). |
 | `MAX_TASKS`, `MAX_PARALLELISM`, `MAX_RUN_SECONDS` | Optional | Defaults `64`, `16`, `3600`. |
+| `GPU_MACHINE_TYPES` | Optional (empty = off) | Comma-separated opt-in GPU shapes: `g2-standard-4/8/12/16/24/32/48/96` (NVIDIA L4) and `a2-highgpu-1g/2g/4g/8g` (NVIDIA A100 40GB). Requires both `ALLOWED_IMAGE_PREFIXES` and `GPU_VM_IMAGE`. GPU jobs run on-demand (`STANDARD`) VMs only and reject `spot=true`. |
+| `GPU_VM_IMAGE` | Required when `GPU_MACHINE_TYPES` is set | `cos` (no-NAT Container-Optimized OS; Batch runs GPU containers with `--privileged` and overrides `ENTRYPOINT`) or `batch-debian` (non-privileged Batch Debian; requires internet egress or Cloud NAT for driver install). |
+| `MAX_GPU_TASKS`, `MAX_GPU_PARALLELISM` | Optional | Defaults `4`, `2` (enforced on top of `MAX_TASKS` and `MAX_PARALLELISM`). |
+| `MAX_GPU_COST_USD` | Optional | Per-job VM-time cost ceiling cap in USD for GPU jobs (excludes boot/driver/image-pull overhead and disks). Unset by default. |
+
+### Optional: Enabling GPU jobs
+
+GPU jobs are **off by default** (`GPU_MACHINE_TYPES` empty). To enable on-demand
+GPU Cloud Batch jobs:
+
+-   **Supported shapes and regions:** Set `GPU_MACHINE_TYPES` to a
+    comma-separated subset of `g2-standard-*` (`4, 8, 12, 16, 24, 32, 48, 96` —
+    1 to 8 NVIDIA L4 GPUs) and `a2-highgpu-*` (`1g, 2g, 4g, 8g` — 1 to 8 NVIDIA
+    A100 40GB GPUs). Spot GPUs, reservations, TPUs, H100 (`a3-*`), T4/V100
+    (`n1-standard-*`), and multi-node MPI GPU clusters are out of scope in v1.
+    The server restricts GPU allocation to `BATCH_REGION`
+    (`allowedLocations: ["regions/$REGION"]`), so verify that your chosen GPU
+    family is available in `$REGION` before enabling it.
+-   **Request GPU quota:** New projects often start with `0` GPU quota. Check
+    your project's regional quotas (`NVIDIA_L4_GPUS`, `NVIDIA_A100_GPUS`, and
+    `A2_CPUS` — `a2-highgpu-*` enforces a dedicated regional `A2_CPUS` quota
+    that defaults to `0` on new projects and `12` on standard projects) as well
+    as the global `GPUS_ALL_REGIONS` quota, and request increases in **IAM &
+    Admin** → **Quotas & System Limits** if needed:
+
+    ```bash
+    gcloud compute regions describe "$REGION" --project="$PROJECT_ID" \
+      --flatten=quotas \
+      --format="table(quotas.metric,quotas.usage,quotas.limit)" \
+      | grep -E "METRIC|NVIDIA_L4_GPUS|NVIDIA_A100_GPUS|A2_CPUS"
+    gcloud compute project-info describe --project="$PROJECT_ID" \
+      --flatten=quotas \
+      --format="table(quotas.metric,quotas.usage,quotas.limit)" \
+      | grep -E "METRIC|GPUS_ALL_REGIONS"
+    ```
+
+-   **CUDA images and `ALLOWED_IMAGE_PREFIXES`:** The server refuses to start
+    with `GPU_MACHINE_TYPES` set unless `ALLOWED_IMAGE_PREFIXES` is also
+    configured, because GPU jobs require container images (`script` jobs are
+    always rejected on GPU shapes). Mirror or build vetted CUDA images in your
+    project's Artifact Registry (`$REGION-docker.pkg.dev/$PROJECT_ID/<repo>/`,
+    granting `roles/artifactregistry.reader` to `$JOB_SA`). For trusted cohorts
+    without VPC-SC, you can optionally append
+    `,us-docker.pkg.dev/deeplearning-platform-release/gcr.io/` to allow Google
+    Deep Learning Containers directly (note this admits all public DLC tags on
+    both CPU and GPU jobs, so mirroring specific digest-pinned images into your
+    own Artifact Registry is recommended). Setting `ALLOWED_IMAGE_PREFIXES`
+    defaults `ALLOW_SCRIPTS=false` (set `ALLOW_SCRIPTS=true` explicitly only if
+    you want host scripts on CPU jobs alongside GPU containers).
+-   **Choose `GPU_VM_IMAGE` (`cos` vs `batch-debian`):** The server requires
+    `GPU_VM_IMAGE` to be set explicitly whenever `GPU_MACHINE_TYPES` is set:
+    -   `GPU_VM_IMAGE=cos`: runs GPU jobs on Container-Optimized OS, which works
+        without Cloud NAT (`ALLOW_EXTERNAL_IP=false`) via Private Google Access.
+        Cloud Batch Agent runs COS GPU containers with `--privileged` to expose
+        NVIDIA devices and overrides `ENTRYPOINT` with a `/bin/sh` wrapper
+        script (so callers must pass a non-empty executable `command` such as
+        `["/bin/bash", "-c", ...]`).
+    -   `GPU_VM_IMAGE=batch-debian`: runs non-privileged containers on Batch
+        Debian and preserves locked-down image `ENTRYPOINT`s (can be used with
+        `ALLOW_EXTERNAL_IP=false` when your VPC has Cloud NAT, or with
+        `ALLOW_EXTERNAL_IP=true`). Requires internet egress for NVIDIA driver
+        installation on VM boot.
+-   **Cost and caps:** GPU jobs run on-demand (`STANDARD`) VMs only (rejecting
+    `spot=true`) and automatically configure `installGpuDrivers`,
+    `accelerators`, a boot disk of `max(100 GB, boot_disk_gb)` (up to 2,000 GB),
+    and `--shm-size` (8 GB on `g2-standard-4`, 16 GB on larger shapes; Batch
+    Agent attaches GPUs automatically without `--gpus all`). Set
+    `MAX_GPU_TASKS` (default `4`), `MAX_GPU_PARALLELISM` (default `2`),
+    `MAX_RUN_SECONDS`, and `MAX_GPU_COST_USD` (for example
+    `MAX_GPU_COST_USD=25`) to bound spend. Built-in on-demand `us-central1` list
+    prices (as of 2026-10) are scaled outside `us-central1` by `1.25x` (`1.3x`
+    in `asia-northeast1`/`3`, `1.4x` in `europe-west6`, `1.65x` in
+    `me-central2`); note that `MaxCost` and `MAX_GPU_COST_USD` cover VM run time
+    only and exclude driver/image setup time (~5–6 min) and boot disk charges.
+    Platform permission cards show the GPU model/count and boot disk size inside
+    the existing `Machine` row (for example
+    `g2-standard-24 + 2x NVIDIA L4, 100GB disk, standard VMs`).
+-   **Deployment-wide trust boundary and VPC-SC:** Section 1 and Section 2
+    guardrails still apply — mutually trusted cohort per project, split
+    input/output buckets, mandatory **Ask** policy on `submit_batch_job` and
+    `cancel_batch_job`, and `ALLOW_EXTERNAL_IP=false` with no Cloud NAT.
+    Enabling `GPU_MACHINE_TYPES` (especially with `GPU_VM_IMAGE=cos`, where
+    containers run `--privileged` and override `ENTRYPOINT`) widens the trust
+    boundary of the **entire deployment**, not just GPU jobs, because CPU and
+    GPU jobs share `$JOB_SA`, buckets, and `ALLOWED_IMAGE_PREFIXES`. Keep
+    deployments holding untrusted or regulated data GPU-disabled, and isolate
+    GPU workloads in a separate project, buckets, and `$JOB_SA`. Under VPC-SC
+    (Section 7), mirror your vetted CUDA image into your project's Artifact
+    Registry and verify a dry-run GPU job under your perimeter, since
+    `installGpuDrivers: true` also fetches COS NVIDIA driver artifacts at VM
+    boot.
+
+To enable GPUs in Section 4's `gcloud run deploy`, add a trailing `\` to the
+`BATCH_SUBNETWORK` line and append these variables before the closing `"` of
+`--set-env-vars` (replace `<repo>` with your Artifact Registry repository, or
+append `,us-docker.pkg.dev/deeplearning-platform-release/gcr.io/` for trusted
+non-VPC-SC cohorts):
+
+```text
+|ALLOWED_IMAGE_PREFIXES=$REGION-docker.pkg.dev/$PROJECT_ID/<repo>/\
+|GPU_MACHINE_TYPES=g2-standard-4,g2-standard-24\
+|GPU_VM_IMAGE=cos\
+|MAX_GPU_TASKS=4\
+|MAX_GPU_PARALLELISM=2\
+|MAX_GPU_COST_USD=25
+```
+
+After updating Cloud Run with `GPU_MACHINE_TYPES`, return to Section 5 and click
+**Refresh tools** so Gemini Enterprise picks up the updated `submit_batch_job`
+and `preview_batch_job` schemas.
 
 ### Startup and health check
 
@@ -518,18 +628,29 @@ logs to attribute jobs to callers.
     `tools/smoke_test.py` exercises `GET /`, HTTP 401 refusal (and HTTP 403
     refusal when `--denied-token-cmd` or `MCP_DENIED_BEARER_TOKEN` is passed),
     MCP handshake, job submit/poll/logs/outputs, and cancel end to end. Each run
-    submits two short billed Spot jobs and leaves `ok.txt` under the output path
-    for you to clean up afterward (pass `--container-image` if
-    `ALLOW_SCRIPTS=false`). Run it only against a dedicated test deployment
-    whose allowlist includes your token's user and whose `ALLOWED_CLIENT_IDS`
-    includes your test token's `azp` — never widen `ALLOWED_CLIENT_IDS` on a
-    production deployment just to run smoke tests:
+    submits two short billed jobs (Spot CPU jobs by default, or on-demand GPU
+    jobs with `--gpu`) and leaves `ok.txt` (plus `gpu.txt` under `--gpu`) under
+    the output path for you to clean up afterward (pass `--container-image` if
+    `ALLOW_SCRIPTS=false` or `--gpu` is set). Run it only against a dedicated
+    test deployment whose allowlist includes your token's user and whose
+    `ALLOWED_CLIENT_IDS` includes your test token's `azp` — never widen
+    `ALLOWED_CLIENT_IDS` on a production deployment just to run smoke tests:
 
 ```bash
 python3 tools/smoke_test.py \
   --url "<test service URL>" \
   --output-uri "gs://$OUT_BUCKET/verify/" \
   --mode platform \
+  --token-cmd "gcloud auth print-access-token"
+
+# Optional GPU smoke test (when GPU_MACHINE_TYPES is configured; defaults to
+# g2-standard-4 and a 900s timeout; override with --machine-type as needed):
+python3 tools/smoke_test.py \
+  --url "<test service URL>" \
+  --output-uri "gs://$OUT_BUCKET/verify-gpu/" \
+  --mode platform \
+  --gpu \
+  --container-image "<allowlisted CUDA image>" \
   --token-cmd "gcloud auth print-access-token"
 ```
 
@@ -697,6 +818,7 @@ trigger uncached HTTP 401 `tokeninfo` lookups up to
 | `PERMISSION_DENIED` on Cloud Batch, Storage, or Logging | Check IAM roles on `hpc-mcp` (`roles/batch.jobsEditor`, `roles/logging.viewer`, `roles/iam.serviceAccountUser` on `hpc-job`, bucket `objectViewer`) and `hpc-job`, or check VPC-SC audit logs for perimeter denials. End users need no Batch roles. If `PERMISSION_DENIED` comes from the Cloud Storage connector, verify the end user holds `roles/mcp.toolUser` on `$PROJECT_ID`, `roles/storage.objectViewer` on the target bucket (Section 2; intentionally omitted on regulated buckets), and the Section 7 VPC-SC ingress rule. |
 | Read tools show permission cards (or `preview_batch_job` missing) | Verify `CONFIRMATION_MODE=platform` (and `READ_ONLY_TOOLS` unset) on Cloud Run, click **Refresh tools** in Gemini Admin Console so all 8 tools are published, then set read tools (`get_batch_job`, `list_batch_jobs`, `get_job_logs`, `list_job_outputs`, `read_output_text`, `preview_batch_job`) to **Allow** and write tools (`submit_batch_job`, `cancel_batch_job`) to **Ask**. |
 | Connector unavailable to users or fails to create | In Gemini Admin Console, open **Manage access**, turn it **On**, and click **Save** (**Default = Allow** alone is not enough), then click **Refresh tools**. If creation fails with no error, check `constraints/discoveryengine.managed.disableCustomMcpServerConnector` (Section 5) or ask your Google Cloud account team. |
+| `Quota exceeded` or `No capacity` (`error_hint` on `get_batch_job` or HTTP 429 on `submit_batch_job`) | Check regional and global GPU/VM quotas (see Section 4's `--flatten=quotas` commands; drop the `grep` filter for CPU jobs) and request an increase if needed, or try again later / reduce parallelism or GPU count. Cancel any blocked active job via `cancel_batch_job`. |
 | `GET /healthz` returns HTTP 404 on Cloud Run | Cloud Run's Google Frontend intercepts `/*z` paths on `*.run.app`. Check server health with `GET /` instead. |
 
 This open-source solution is maintained and released directly from
